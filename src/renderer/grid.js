@@ -1,6 +1,6 @@
 // --- Grid rendering: masonry, card, and list views ---
 
-import { state, CONFIG, dom } from './state.js';
+import { state, CONFIG, dom, PAGE_SIZE, resetVisibleCount } from './state.js';
 import { buildCardHtml, buildListItemHtml, addCardActions, buildShareButton, buildRemoveBookmarkButton } from './card.js';
 import { loadOgCard, mediaHeight } from './media.js';
 import { selectState, toggleCardSelected } from './select.js';
@@ -522,6 +522,7 @@ export const applyFilters = () => {
   };
   results.sort(sortFns[state.activeSort] || sortFns.newest);
   state.filteredBookmarks = results;
+  resetVisibleCount();
 
   const badge = document.getElementById("results-count");
   if (badge) badge.textContent = results.length;
@@ -578,7 +579,13 @@ const renderMasonryItems = (bookmarks, target, sharedVideoObserver) => {
 const renderMasonry = (sharedVideoObserver) => {
   dom.grid.className = "grid-masonry-date";
 
-  for (const group of groupBookmarksByMonth(state.filteredBookmarks)) {
+  // Group by month, then render complete groups up to visibleCount
+  const groups = groupBookmarksByMonth(state.filteredBookmarks);
+  let renderedCount = 0;
+
+  for (const group of groups) {
+    if (renderedCount >= state.visibleCount) break;
+
     const section = document.createElement("section");
     section.className = "date-section";
     section.setAttribute("aria-label", group.label);
@@ -588,7 +595,14 @@ const renderMasonry = (sharedVideoObserver) => {
     sectionGrid.className = "date-section-grid";
     section.appendChild(sectionGrid);
 
-    renderMasonryItems(group.items, sectionGrid, sharedVideoObserver);
+    // If this group would exceed visibleCount, only render the remaining items
+    const remaining = state.visibleCount - renderedCount;
+    const itemsToRender = group.items.length <= remaining
+      ? group.items
+      : group.items.slice(0, remaining);
+
+    renderMasonryItems(itemsToRender, sectionGrid, sharedVideoObserver);
+    renderedCount += itemsToRender.length;
     dom.grid.appendChild(section);
   }
 };
@@ -600,7 +614,8 @@ const renderCardGrid = (sharedVideoObserver) => {
   const colCount = CONFIG.COLS;
   dom.grid.style.setProperty("--card-cols", colCount);
 
-  for (const bm of state.filteredBookmarks) {
+  const visibleBookmarks = state.filteredBookmarks.slice(0, state.visibleCount);
+  for (const bm of visibleBookmarks) {
     const hasMedia = bm.images && bm.images.length > 0;
     const item = document.createElement("div");
     item.className = hasMedia ? "grid-item card-view-item" : "grid-item card-view-item grid-item--text";
@@ -616,7 +631,8 @@ const renderCardGrid = (sharedVideoObserver) => {
 const renderList = (sharedVideoObserver) => {
   dom.grid.className = "grid-list";
 
-  for (const bm of state.filteredBookmarks) {
+  const visibleBookmarks = state.filteredBookmarks.slice(0, state.visibleCount);
+  for (const bm of visibleBookmarks) {
     const hasMedia = bm.images && bm.images.length > 0;
     const item = document.createElement("div");
     item.className = "list-item";
@@ -720,6 +736,7 @@ export const renderGrid = () => {
     renderMasonry(sharedVideoObserver);
   }
 
+  updateSentinel();
   dom.viewport.scrollTop = 0;
   scheduleDateRailRefresh();
 };
@@ -756,4 +773,123 @@ export const rebuildGrid = (withAnimation = true) => {
       state.isTransitioning = false;
     }, 300);
   }, 200);
+};
+
+// --- Infinite scroll ---
+
+let scrollSentinel = null;
+let scrollObserver = null;
+
+const removeSentinel = () => {
+  if (scrollSentinel && scrollSentinel.parentNode) {
+    scrollSentinel.remove();
+  }
+};
+
+const updateSentinel = () => {
+  removeSentinel();
+
+  // Don't add sentinel if all items are already visible
+  if (state.visibleCount >= state.filteredBookmarks.length) return;
+
+  scrollSentinel = document.createElement("div");
+  scrollSentinel.className = "scroll-sentinel";
+  scrollSentinel.setAttribute("aria-hidden", "true");
+  dom.grid.parentNode.appendChild(scrollSentinel);
+
+  if (scrollObserver) scrollObserver.observe(scrollSentinel);
+};
+
+const loadMore = () => {
+  if (state.visibleCount >= state.filteredBookmarks.length) return;
+
+  const prevCount = state.visibleCount;
+  state.visibleCount = Math.min(
+    state.visibleCount + PAGE_SIZE,
+    state.filteredBookmarks.length
+  );
+
+  // Append new items instead of re-rendering everything
+  const sharedVideoObserver = getVideoObserver();
+  const newBookmarks = state.filteredBookmarks.slice(prevCount, state.visibleCount);
+
+  if (state.activeView === "list") {
+    appendListItems(newBookmarks, sharedVideoObserver);
+  } else if (state.activeView === "card") {
+    appendCardItems(newBookmarks, sharedVideoObserver);
+  } else {
+    // Masonry: re-render is simpler due to column balancing
+    renderGrid();
+    return;
+  }
+
+  updateSentinel();
+};
+
+const appendCardItems = (bookmarks, sharedVideoObserver) => {
+  for (const bm of bookmarks) {
+    const hasMedia = bm.images && bm.images.length > 0;
+    const item = document.createElement("div");
+    item.className = hasMedia ? "grid-item card-view-item" : "grid-item card-view-item grid-item--text";
+    applyDateInfo(item, bm);
+    item.innerHTML = buildCardHtml(bm);
+    setupCardInteractions(item, bm, hasMedia, sharedVideoObserver);
+    dom.grid.appendChild(item);
+  }
+};
+
+const appendListItems = (bookmarks, sharedVideoObserver) => {
+  for (const bm of bookmarks) {
+    const hasMedia = bm.images && bm.images.length > 0;
+    const item = document.createElement("div");
+    item.className = "list-item";
+    applyDateInfo(item, bm);
+    item.innerHTML = buildListItemHtml(bm);
+
+    const videoEl = item.querySelector(".card-video");
+    if (videoEl) { sharedVideoObserver.observe(videoEl); bindVideoLoader(videoEl); }
+
+    item.addEventListener("click", (e) => {
+      if (selectState.isSelectMode && hasMedia) {
+        e.stopPropagation();
+        toggleCardSelected(bm.id, item);
+        return;
+      }
+      if (selectState.isSelectMode) return;
+      openLightbox(item, bm);
+    });
+    if (!hasMedia) wireOgClick(item, bm);
+
+    if (hasMedia) {
+      const checkbox = document.createElement("div");
+      checkbox.className = "card-checkbox";
+      item.appendChild(checkbox);
+      if (selectState.selectedIds.has(bm.id)) item.classList.add("selected");
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "card-actions card-actions--list";
+    actions.appendChild(buildShareButton(bm));
+    actions.appendChild(buildRemoveBookmarkButton(bm));
+    item.appendChild(actions);
+
+    dom.grid.appendChild(item);
+  }
+};
+
+export const setupInfiniteScroll = () => {
+  if (scrollObserver) scrollObserver.disconnect();
+
+  scrollObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (entry.isIntersecting) {
+        loadMore();
+      }
+    }
+  }, {
+    root: dom.viewport,
+    rootMargin: "400px",
+  });
+
+  updateSentinel();
 };

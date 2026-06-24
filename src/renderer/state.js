@@ -1,5 +1,7 @@
 // Shared application state — all modules import from here
 
+export const PAGE_SIZE = 50;
+
 const PERSIST_KEY = "tbg_view_state_v1";
 
 const DEFAULT_VIEW_FIELDS = {
@@ -44,6 +46,7 @@ export const state = {
   searchDebounceTimer: null,
   isTransitioning: false,
   viewFields: mergedViewFields,
+  visibleCount: PAGE_SIZE,
 };
 
 const persistedCols = Number(persisted.cols);
@@ -71,6 +74,10 @@ export const applyTheme = (theme) => {
   state.activeTheme = theme;
   document.documentElement.dataset.theme = theme;
   saveViewState();
+};
+
+export const resetVisibleCount = () => {
+  state.visibleCount = PAGE_SIZE;
 };
 
 // DOM element references — call initDOM() after DOMContentLoaded

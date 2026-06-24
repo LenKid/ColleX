@@ -2,7 +2,7 @@
 // All logic is split into modules under src/renderer/
 
 import { state, dom, initDOM } from './src/renderer/state.js';
-import { applyFilters, renderGrid } from './src/renderer/grid.js';
+import { applyFilters, renderGrid, setupInfiniteScroll } from './src/renderer/grid.js';
 import {
   createAppLogo,
   createSearchBar,
@@ -74,6 +74,7 @@ const init = async () => {
   await new Promise((r) => requestAnimationFrame(r));
 
   renderGrid();
+  setupInfiniteScroll();
 
   // First-launch auto sync: wait for userInfo so the 24h cooldown (reflected
   // in the sync button's disabled state) is respected.

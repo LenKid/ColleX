@@ -350,6 +350,12 @@ body {
   align-items: flex-start;
 }
 
+.scroll-sentinel {
+  width: 100%;
+  height: 1px;
+  pointer-events: none;
+}
+
 #grid.grid-masonry-date {
   flex-direction: column;
   gap: 18px;
