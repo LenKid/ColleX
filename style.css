@@ -350,10 +350,284 @@ body {
   align-items: flex-start;
 }
 
+#grid.has-page-bar {
+  padding-left: 46px;
+}
+
 .scroll-sentinel {
   width: 100%;
   height: 1px;
   pointer-events: none;
+}
+
+/* --- Pagination sidebar --- */
+
+/* --- Pagination modal (centered overlay) --- */
+
+.pag-modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: rgba(0, 0, 0, 0.5);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  animation: pagFadeIn 0.15s ease;
+}
+
+.pag-modal-overlay.open {
+  display: flex;
+}
+
+@keyframes pagFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.pag-modal {
+  background: var(--dropdown-bg);
+  border: 1px solid rgba(var(--fg-rgb), 0.12);
+  border-radius: 14px;
+  width: 300px;
+  max-width: calc(100vw - 40px);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.4);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  animation: pagSlideIn 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes pagSlideIn {
+  from { transform: translateY(12px) scale(0.97); opacity: 0; }
+  to { transform: translateY(0) scale(1); opacity: 1; }
+}
+
+.pag-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 18px 12px;
+}
+
+.pag-modal-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.pag-modal-close {
+  background: none;
+  border: none;
+  color: rgba(var(--fg-rgb), 0.5);
+  cursor: pointer;
+  padding: 4px;
+  border-radius: 6px;
+  transition: color 0.15s, background 0.15s;
+}
+
+.pag-modal-close:hover {
+  color: var(--fg);
+  background: rgba(var(--fg-rgb), 0.1);
+}
+
+#pag-modal-content {
+  padding: 0 18px 18px;
+}
+
+.pag-modal-section {
+  margin-bottom: 4px;
+}
+
+.pag-modal-section + .pag-modal-divider {
+  margin: 10px 0;
+}
+
+.pag-modal-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: rgba(var(--fg-rgb), 0.45);
+  margin-bottom: 8px;
+}
+
+.pag-modal-options {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.pag-modal-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  background: none;
+  border: none;
+  border-radius: 8px;
+  color: rgba(var(--fg-rgb), 0.7);
+  font-size: 13px;
+  font-family: inherit;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s;
+}
+
+.pag-modal-option:hover {
+  background: rgba(var(--fg-rgb), 0.08);
+}
+
+.pag-modal-option.active {
+  color: var(--fg);
+}
+
+.pag-modal-radio {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 2px solid rgba(var(--fg-rgb), 0.25);
+  flex-shrink: 0;
+  position: relative;
+}
+
+.pag-modal-option.active .pag-modal-radio {
+  border-color: #1d9bf0;
+}
+
+.pag-modal-option.active .pag-modal-radio::after {
+  content: "";
+  position: absolute;
+  inset: 2.5px;
+  border-radius: 50%;
+  background: #1d9bf0;
+}
+
+.pag-modal-divider {
+  height: 1px;
+  background: rgba(var(--fg-rgb), 0.08);
+  margin: 10px 0;
+}
+
+/* --- Vertical page bar (left side) --- */
+
+.page-bar {
+  position: fixed;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 8px 6px;
+  background: var(--dropdown-bg);
+  border-right: 1px solid rgba(var(--fg-rgb), 0.1);
+  border-radius: 0 12px 12px 0;
+  backdrop-filter: blur(12px);
+}
+
+.page-bar-arrow {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  border: 1px solid rgba(var(--fg-rgb), 0.1);
+  background: rgba(var(--fg-rgb), 0.05);
+  color: rgba(var(--fg-rgb), 0.6);
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.page-bar-arrow:hover:not(:disabled) {
+  background: rgba(var(--fg-rgb), 0.12);
+  color: var(--fg);
+}
+
+.page-bar-arrow:disabled {
+  opacity: 0.25;
+  cursor: not-allowed;
+}
+
+.page-bar-num {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: none;
+  color: rgba(var(--fg-rgb), 0.5);
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.page-bar-num:hover {
+  background: rgba(var(--fg-rgb), 0.08);
+  color: var(--fg);
+}
+
+.page-bar-num.active {
+  background: rgba(29, 155, 240, 0.15);
+  border-color: rgba(29, 155, 240, 0.3);
+  color: #1d9bf0;
+  font-weight: 600;
+}
+
+.page-bar-ellipsis {
+  color: rgba(var(--fg-rgb), 0.3);
+  font-size: 10px;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+}
+
+.page-bar-info {
+  font-size: 10px;
+  color: rgba(var(--fg-rgb), 0.4);
+  text-align: center;
+  padding: 4px 0 2px;
+  user-select: none;
+}
+
+.page-bar-jump {
+  padding-top: 4px;
+  border-top: 1px solid rgba(var(--fg-rgb), 0.08);
+  margin-top: 2px;
+}
+
+.page-bar-jump-input {
+  width: 34px;
+  height: 24px;
+  text-align: center;
+  border-radius: 5px;
+  border: 1px solid rgba(var(--fg-rgb), 0.12);
+  background: rgba(var(--fg-rgb), 0.05);
+  color: var(--fg);
+  font-size: 11px;
+  font-family: inherit;
+  outline: none;
+  transition: border-color 0.15s;
+}
+
+.page-bar-jump-input:focus {
+  border-color: #1d9bf0;
+}
+
+.page-bar-jump-input::-webkit-inner-spin-button,
+.page-bar-jump-input::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.page-bar-jump-input {
+  -moz-appearance: textfield;
 }
 
 #grid.grid-masonry-date {
@@ -2051,6 +2325,32 @@ body {
 .select-toggle.active {
   background: var(--pill-bg-active);
   border-color: rgba(var(--fg-rgb), 0.25);
+  color: var(--fg);
+}
+
+.pagination-pill {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 13px;
+  box-sizing: border-box;
+  background: var(--pill-bg);
+  border: 1px solid rgba(var(--fg-rgb), 0.12);
+  border-radius: 100px;
+  color: rgba(var(--fg-rgb), 0.7);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  backdrop-filter: blur(12px);
+  transition: background 0.15s ease, color 0.15s ease;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.pagination-pill:hover {
+  background: var(--pill-bg-hover);
   color: var(--fg);
 }
 

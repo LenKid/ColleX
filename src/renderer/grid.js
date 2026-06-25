@@ -1,6 +1,6 @@
 // --- Grid rendering: masonry, card, and list views ---
 
-import { state, CONFIG, dom, PAGE_SIZE, resetVisibleCount } from './state.js';
+import { state, CONFIG, dom, resetVisibleCount } from './state.js';
 import { buildCardHtml, buildListItemHtml, addCardActions, buildShareButton, buildRemoveBookmarkButton } from './card.js';
 import { loadOgCard, mediaHeight } from './media.js';
 import { selectState, toggleCardSelected } from './select.js';
@@ -486,7 +486,7 @@ const scrollToMonth = (month, duration) => {
   dateRail.scrollRaf = requestAnimationFrame(step);
 };
 
-export const applyFilters = () => {
+export const applyFilters = (keepPage = false) => {
   // Media type filter
   let results;
   if (state.activeMediaType !== "all") {
@@ -522,7 +522,7 @@ export const applyFilters = () => {
   };
   results.sort(sortFns[state.activeSort] || sortFns.newest);
   state.filteredBookmarks = results;
-  resetVisibleCount();
+  resetVisibleCount(keepPage);
 
   const badge = document.getElementById("results-count");
   if (badge) badge.textContent = results.length;
@@ -579,12 +579,28 @@ const renderMasonryItems = (bookmarks, target, sharedVideoObserver) => {
 const renderMasonry = (sharedVideoObserver) => {
   dom.grid.className = "grid-masonry-date";
 
-  // Group by month, then render complete groups up to visibleCount
+  // Group by month, then render items in the current page range
   const groups = groupBookmarksByMonth(state.filteredBookmarks);
-  let renderedCount = 0;
 
+  let sliceStart, sliceEnd;
+  if (state.paginationMode === "paged") {
+    sliceStart = (state.currentPage - 1) * state.pageSize;
+    sliceEnd = state.currentPage * state.pageSize;
+  } else {
+    sliceStart = 0;
+    sliceEnd = state.visibleCount;
+  }
+
+  // Flatten groups to find page boundaries
+  let globalIdx = 0;
   for (const group of groups) {
-    if (renderedCount >= state.visibleCount) break;
+    const groupStart = globalIdx;
+    const groupEnd = globalIdx + group.items.length;
+
+    // Skip groups that end before our slice
+    if (groupEnd <= sliceStart) { globalIdx = groupEnd; continue; }
+    // Stop after groups that start at or after our slice end
+    if (groupStart >= sliceEnd) break;
 
     const section = document.createElement("section");
     section.className = "date-section";
@@ -595,15 +611,14 @@ const renderMasonry = (sharedVideoObserver) => {
     sectionGrid.className = "date-section-grid";
     section.appendChild(sectionGrid);
 
-    // If this group would exceed visibleCount, only render the remaining items
-    const remaining = state.visibleCount - renderedCount;
-    const itemsToRender = group.items.length <= remaining
-      ? group.items
-      : group.items.slice(0, remaining);
+    // Calculate which items in this group fall within the slice
+    const localStart = Math.max(0, sliceStart - groupStart);
+    const localEnd = Math.min(group.items.length, sliceEnd - groupStart);
+    const itemsToRender = group.items.slice(localStart, localEnd);
 
     renderMasonryItems(itemsToRender, sectionGrid, sharedVideoObserver);
-    renderedCount += itemsToRender.length;
     dom.grid.appendChild(section);
+    globalIdx = groupEnd;
   }
 };
 
@@ -614,7 +629,9 @@ const renderCardGrid = (sharedVideoObserver) => {
   const colCount = CONFIG.COLS;
   dom.grid.style.setProperty("--card-cols", colCount);
 
-  const visibleBookmarks = state.filteredBookmarks.slice(0, state.visibleCount);
+  const sliceStart = state.paginationMode === "paged" ? (state.currentPage - 1) * state.pageSize : 0;
+  const sliceEnd = state.paginationMode === "paged" ? state.currentPage * state.pageSize : state.visibleCount;
+  const visibleBookmarks = state.filteredBookmarks.slice(sliceStart, sliceEnd);
   for (const bm of visibleBookmarks) {
     const hasMedia = bm.images && bm.images.length > 0;
     const item = document.createElement("div");
@@ -631,7 +648,9 @@ const renderCardGrid = (sharedVideoObserver) => {
 const renderList = (sharedVideoObserver) => {
   dom.grid.className = "grid-list";
 
-  const visibleBookmarks = state.filteredBookmarks.slice(0, state.visibleCount);
+  const sliceStart = state.paginationMode === "paged" ? (state.currentPage - 1) * state.pageSize : 0;
+  const sliceEnd = state.paginationMode === "paged" ? state.currentPage * state.pageSize : state.visibleCount;
+  const visibleBookmarks = state.filteredBookmarks.slice(sliceStart, sliceEnd);
   for (const bm of visibleBookmarks) {
     const hasMedia = bm.images && bm.images.length > 0;
     const item = document.createElement("div");
@@ -718,6 +737,138 @@ const setupCardInteractions = (item, bm, hasMedia, sharedVideoObserver) => {
   });
 };
 
+// --- Vertical page bar (left side, always visible in paged mode) ---
+
+let pageBarEl = null;
+
+const removePageBar = () => {
+  if (pageBarEl && pageBarEl.parentNode) {
+    pageBarEl.remove();
+    pageBarEl = null;
+  }
+};
+
+const renderPageBar = () => {
+  removePageBar();
+
+  if (state.paginationMode !== "paged") {
+    dom.grid.classList.remove("has-page-bar");
+    return;
+  }
+
+  const total = state.filteredBookmarks.length;
+  const totalPages = Math.ceil(total / state.pageSize) || 1;
+
+  if (state.currentPage > totalPages) state.currentPage = totalPages;
+  if (state.currentPage < 1) state.currentPage = 1;
+  state.visibleCount = state.currentPage * state.pageSize;
+
+  pageBarEl = document.createElement("div");
+  pageBarEl.className = "page-bar";
+
+  const cur = state.currentPage;
+  const tp = totalPages;
+
+  // Build page numbers
+  const pages = [];
+  const addPage = (p) => {
+    const btn = document.createElement("button");
+    btn.className = "page-bar-num" + (p === cur ? " active" : "");
+    btn.textContent = p;
+    btn.addEventListener("click", () => {
+      if (p === state.currentPage) return;
+      state.currentPage = p;
+      state.visibleCount = state.currentPage * state.pageSize;
+      applyFilters(true);
+      renderGrid();
+    });
+    pages.push(btn);
+  };
+  const addEllipsis = () => {
+    const span = document.createElement("span");
+    span.className = "page-bar-ellipsis";
+    span.textContent = "\u2026";
+    pages.push(span);
+  };
+
+  if (tp <= 9) {
+    for (let i = 1; i <= tp; i++) addPage(i);
+  } else {
+    addPage(1);
+    if (cur > 5) addEllipsis();
+    const start = Math.max(2, cur - 3);
+    const end = Math.min(tp - 1, cur + 3);
+    for (let i = start; i <= end; i++) addPage(i);
+    if (cur < tp - 4) addEllipsis();
+    addPage(tp);
+  }
+
+  // Prev button
+  const prevBtn = document.createElement("button");
+  prevBtn.className = "page-bar-arrow";
+  prevBtn.innerHTML = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>`;
+  prevBtn.disabled = cur <= 1;
+  prevBtn.addEventListener("click", () => {
+    if (state.currentPage > 1) {
+      state.currentPage--;
+      state.visibleCount = state.currentPage * state.pageSize;
+      applyFilters(true);
+      renderGrid();
+    }
+  });
+
+  // Next button
+  const nextBtn = document.createElement("button");
+  nextBtn.className = "page-bar-arrow";
+  nextBtn.innerHTML = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
+  nextBtn.disabled = cur >= tp;
+  nextBtn.addEventListener("click", () => {
+    if (state.currentPage < tp) {
+      state.currentPage++;
+      state.visibleCount = state.currentPage * state.pageSize;
+      applyFilters(true);
+      renderGrid();
+    }
+  });
+
+  // Page info
+  const info = document.createElement("div");
+  info.className = "page-bar-info";
+  info.textContent = `${cur}/${tp}`;
+
+  // Jump input
+  const jumpWrap = document.createElement("div");
+  jumpWrap.className = "page-bar-jump";
+  const jumpInput = document.createElement("input");
+  jumpInput.type = "number";
+  jumpInput.min = "1";
+  jumpInput.max = String(tp);
+  jumpInput.value = String(cur);
+  jumpInput.className = "page-bar-jump-input";
+  jumpInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      const p = Math.max(1, Math.min(Number(jumpInput.value), tp));
+      if (p !== state.currentPage) {
+        state.currentPage = p;
+        state.visibleCount = state.currentPage * state.pageSize;
+        applyFilters(true);
+        renderGrid();
+      }
+      jumpInput.blur();
+    }
+  });
+  jumpWrap.appendChild(jumpInput);
+
+  pageBarEl.appendChild(prevBtn);
+  for (const el of pages) pageBarEl.appendChild(el);
+  pageBarEl.appendChild(nextBtn);
+  pageBarEl.appendChild(info);
+  pageBarEl.appendChild(jumpWrap);
+
+  dom.grid.parentNode.appendChild(pageBarEl);
+  dom.grid.classList.add("has-page-bar");
+};
+
 export const renderGrid = () => {
   dom.grid.innerHTML = "";
   dom.grid.className = "";
@@ -736,7 +887,15 @@ export const renderGrid = () => {
     renderMasonry(sharedVideoObserver);
   }
 
+  // Remove any existing pagination controls
+  const existingPagination = dom.grid.parentNode.querySelector(".pagination-controls");
+  if (existingPagination) existingPagination.remove();
+
+  // Render vertical page bar (left side)
+  renderPageBar();
+
   updateSentinel();
+
   dom.viewport.scrollTop = 0;
   scheduleDateRailRefresh();
 };
@@ -744,12 +903,12 @@ export const renderGrid = () => {
 let fadeOutTimer = null;
 let fadeInTimer = null;
 
-export const rebuildGrid = (withAnimation = true) => {
+export const rebuildGrid = (withAnimation = true, keepPage = false) => {
   if (fadeOutTimer) { clearTimeout(fadeOutTimer); fadeOutTimer = null; }
   if (fadeInTimer) { clearTimeout(fadeInTimer); fadeInTimer = null; }
 
   if (!withAnimation) {
-    applyFilters();
+    applyFilters(keepPage);
     renderGrid();
     dom.grid.style.transition = "";
     dom.grid.style.opacity = "1";
@@ -762,7 +921,7 @@ export const rebuildGrid = (withAnimation = true) => {
   dom.grid.style.opacity = "0";
   fadeOutTimer = setTimeout(() => {
     fadeOutTimer = null;
-    applyFilters();
+    applyFilters(keepPage);
     renderGrid();
     void dom.grid.offsetHeight;
     dom.grid.style.transition = "opacity 0.3s ease";
@@ -789,6 +948,9 @@ const removeSentinel = () => {
 const updateSentinel = () => {
   removeSentinel();
 
+  // Only add sentinel in infinite scroll mode
+  if (state.paginationMode !== "infinite") return;
+
   // Don't add sentinel if all items are already visible
   if (state.visibleCount >= state.filteredBookmarks.length) return;
 
@@ -805,7 +967,7 @@ const loadMore = () => {
 
   const prevCount = state.visibleCount;
   state.visibleCount = Math.min(
-    state.visibleCount + PAGE_SIZE,
+    state.visibleCount + state.pageSize,
     state.filteredBookmarks.length
   );
 
@@ -879,6 +1041,12 @@ const appendListItems = (bookmarks, sharedVideoObserver) => {
 
 export const setupInfiniteScroll = () => {
   if (scrollObserver) scrollObserver.disconnect();
+
+  // Only set up IntersectionObserver in infinite scroll mode
+  if (state.paginationMode !== "infinite") {
+    updateSentinel();
+    return;
+  }
 
   scrollObserver = new IntersectionObserver((entries) => {
     for (const entry of entries) {

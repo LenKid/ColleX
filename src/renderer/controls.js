@@ -1,6 +1,6 @@
 // --- UI Controls: search, media filter, view menu, sort, folder, bottom bar, user pill ---
 
-import { state, CONFIG, saveViewState, applyTheme } from './state.js';
+import { state, CONFIG, saveViewState, applyTheme, VALID_PAGE_SIZES } from './state.js';
 import { escapeHtml, stopControlEvents } from './helpers.js';
 import { rebuildGrid } from './grid.js';
 import { selectState, enterSelectMode, exitSelectMode, downloadSelected } from './select.js';
@@ -124,6 +124,111 @@ export const createBottomControls = () => {
   badge.className = "results-count";
   badge.textContent = state.filteredBookmarks.length;
 
+  // Pagination pill + sidebar
+  const pagPill = document.createElement("div");
+  pagPill.id = "pagination-pill";
+  pagPill.className = "pagination-pill";
+  const updatePagPillLabel = () => {
+    const label = state.paginationMode === "paged" ? "Paged" : "Infinite Scroll";
+    const size = state.pageSize;
+    pagPill.innerHTML = `
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="9" y1="21" x2="9" y2="9"/>
+      </svg>
+      <span>${label} &middot; ${size}</span>
+    `;
+  };
+  updatePagPillLabel();
+
+  const overlay = document.getElementById("pag-modal-overlay");
+  const modalContent = document.getElementById("pag-modal-content");
+  const modalClose = overlay.querySelector(".pag-modal-close");
+
+  const renderModalContent = () => {
+    modalContent.innerHTML = `
+      <div class="pag-modal-section">
+        <div class="pag-modal-label">Loading Mode</div>
+        <div class="pag-modal-options">
+          <button class="pag-modal-option${state.paginationMode === "infinite" ? " active" : ""}" data-mode="infinite">
+            <span class="pag-modal-radio"></span>
+            <span>Infinite Scroll</span>
+          </button>
+          <button class="pag-modal-option${state.paginationMode === "paged" ? " active" : ""}" data-mode="paged">
+            <span class="pag-modal-radio"></span>
+            <span>Paged</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="pag-modal-divider"></div>
+
+      <div class="pag-modal-section">
+        <div class="pag-modal-label">Items per Page</div>
+        <div class="pag-modal-options">
+          ${VALID_PAGE_SIZES.map((s) => `
+            <button class="pag-modal-option${state.pageSize === s ? " active" : ""}" data-size="${s}">
+              <span class="pag-modal-radio"></span>
+              <span>${s}</span>
+            </button>
+          `).join("")}
+        </div>
+      </div>
+    `;
+
+    const wireUp = () => {
+      // Wire up mode
+      modalContent.querySelectorAll("[data-mode]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const mode = btn.dataset.mode;
+          if (mode === state.paginationMode) return;
+          state.paginationMode = mode;
+          state.currentPage = 1;
+          saveViewState();
+          updatePagPillLabel();
+          rebuildGrid();
+          renderModalContent(); // re-render to show new active state
+        });
+      });
+
+      // Wire up page size
+      modalContent.querySelectorAll("[data-size]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const size = Number(btn.dataset.size);
+          if (size === state.pageSize) return;
+          state.pageSize = size;
+          state.currentPage = 1;
+          saveViewState();
+          updatePagPillLabel();
+          rebuildGrid();
+          renderModalContent(); // re-render to show new active state
+        });
+      });
+    };
+    wireUp();
+  };
+
+  const openModal = () => {
+    renderModalContent();
+    overlay.classList.add("open");
+  };
+
+  const closeModal = () => {
+    overlay.classList.remove("open");
+  };
+
+  modalClose.addEventListener("click", closeModal);
+  overlay.addEventListener("click", (e) => {
+    if (e.target === overlay) closeModal();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && overlay.classList.contains("open")) closeModal();
+  });
+
+  pagPill.addEventListener("click", (e) => {
+    e.stopPropagation();
+    openModal();
+  });
+
   const selectToggle = document.createElement("button");
   selectToggle.id = "select-toggle";
   selectToggle.className = "select-toggle";
@@ -134,6 +239,7 @@ export const createBottomControls = () => {
   });
 
   wrap.appendChild(badge);
+  wrap.appendChild(pagPill);
   wrap.appendChild(selectToggle);
 
   // Sync button — only shown when running inside Electron

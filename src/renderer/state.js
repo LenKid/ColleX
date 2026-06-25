@@ -1,6 +1,7 @@
 // Shared application state — all modules import from here
 
-export const PAGE_SIZE = 50;
+export const DEFAULT_PAGE_SIZE = 50;
+export const VALID_PAGE_SIZES = [25, 50, 100, 200];
 
 const PERSIST_KEY = "tbg_view_state_v1";
 
@@ -33,6 +34,13 @@ const mergedViewFields = {
   list:    { ...DEFAULT_VIEW_FIELDS.list,    ...(persisted.viewFields?.list || {}) },
 };
 
+const persistedCols = Number(persisted.cols);
+export const CONFIG = {
+  COLS: Number.isFinite(persistedCols) && persistedCols >= 2 && persistedCols <= 8 ? persistedCols : 3,
+  GAP: 18,
+};
+
+const validPaginationModes = new Set(["infinite", "paged"]);
 export const state = {
   allBookmarks: [],
   folders: [],
@@ -46,13 +54,10 @@ export const state = {
   searchDebounceTimer: null,
   isTransitioning: false,
   viewFields: mergedViewFields,
-  visibleCount: PAGE_SIZE,
-};
-
-const persistedCols = Number(persisted.cols);
-export const CONFIG = {
-  COLS: Number.isFinite(persistedCols) && persistedCols >= 2 && persistedCols <= 8 ? persistedCols : 3,
-  GAP: 18,
+  paginationMode: validPaginationModes.has(persisted.paginationMode) ? persisted.paginationMode : "infinite",
+  pageSize: VALID_PAGE_SIZES.includes(Number(persisted.pageSize)) ? Number(persisted.pageSize) : DEFAULT_PAGE_SIZE,
+  currentPage: 1,
+  visibleCount: Number(persisted.pageSize) || DEFAULT_PAGE_SIZE,
 };
 
 export const saveViewState = () => {
@@ -65,6 +70,8 @@ export const saveViewState = () => {
       activeTheme: state.activeTheme,
       viewFields: state.viewFields,
       cols: CONFIG.COLS,
+      paginationMode: state.paginationMode,
+      pageSize: state.pageSize,
     }));
   } catch {}
 };
@@ -76,8 +83,11 @@ export const applyTheme = (theme) => {
   saveViewState();
 };
 
-export const resetVisibleCount = () => {
-  state.visibleCount = PAGE_SIZE;
+export const resetVisibleCount = (keepPage = false) => {
+  if (!keepPage) state.currentPage = 1;
+  state.visibleCount = state.paginationMode === "paged"
+    ? state.currentPage * state.pageSize
+    : state.pageSize;
 };
 
 // DOM element references — call initDOM() after DOMContentLoaded
