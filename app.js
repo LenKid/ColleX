@@ -25,6 +25,50 @@ document.documentElement.dataset.theme = state.activeTheme;
 const init = async () => {
   initDOM();
 
+  // Build the chrome (topbar, logo, search, controls) BEFORE loading the
+  // library. With thousands of bookmarks, fetching/parsing the JSON and then
+  // rendering the grid can block paint for seconds — show a real header and
+  // loading status first so the window never looks frozen or empty.
+  const topbar = document.createElement("div");
+  topbar.id = "topbar";
+  document.body.appendChild(topbar);
+
+  const chromeLeft = document.createElement("div");
+  chromeLeft.className = "chrome-left";
+  topbar.appendChild(chromeLeft);
+
+  const status = document.createElement("div");
+  status.id = "library-status";
+  status.className = "library-status";
+  status.setAttribute("role", "status");
+  status.innerHTML = `<span class="library-status-spinner" aria-hidden="true"></span><span>Loading your library…</span>`;
+  dom.viewport.appendChild(status);
+
+  createAppLogo(chromeLeft);
+  createSearchBar(chromeLeft);
+  createMediaTypeFilter(topbar);
+  createBottomControls();
+  const controlsRight = createControlsRight(topbar);
+  createViewMenu(controlsRight);
+  createSortPill(controlsRight);
+  createExportMenu(controlsRight);
+  createThemeToggle(controlsRight);
+  const userPillReady = window.electronAPI?.isElectron
+    ? createUserPill(controlsRight)
+    : null;
+
+  // Keep #viewport's top offset in sync with the actual (possibly wrapped)
+  // header height, so narrow windows never hide the first row of cards.
+  const syncTopbarHeight = () => {
+    const h = Math.ceil(topbar.getBoundingClientRect().height);
+    if (h > 0) document.documentElement.style.setProperty("--topbar-height", `${h}px`);
+  };
+  if (typeof ResizeObserver !== "undefined") new ResizeObserver(syncTopbarHeight).observe(topbar);
+  window.addEventListener("resize", syncTopbarHeight);
+  syncTopbarHeight();
+
+  await new Promise((r) => requestAnimationFrame(r));
+
   try {
     const res = await fetch("./bookmarks-data.json");
     const data = await res.json();
@@ -38,39 +82,19 @@ const init = async () => {
     // Reset persisted folder selection if it no longer exists (after a sync)
     const validFolders = new Set(["All", ...state.folders.map((f) => f.name)]);
     if (!validFolders.has(state.activeFolder)) state.activeFolder = "All";
+    if (state.folders.length > 0) createFolderPill(controlsRight);
     applyFilters();
     console.log(`Loaded ${state.filteredBookmarks.length} bookmarks, ${state.folders.length} folders`);
   } catch (e) {
     console.error("Failed to load bookmarks data:", e);
+    status.innerHTML = `<span>Could not load your library. Check the console for details.</span>`;
+    status.classList.add("library-status--error");
     return;
   }
 
-  // Build the chrome (topbar, logo, search, controls) BEFORE rendering the
-  // grid. For large libraries renderGrid synchronously creates hundreds of
-  // DOM nodes and blocks paint, so doing it first hides the header for
-  // seconds. Controls are cheap — paint them first, then yield so the
-  // browser can show them before we start the heavier grid work.
+  status.remove();
 
-  const topbar = document.createElement("div");
-  topbar.id = "topbar";
-  document.body.appendChild(topbar);
-
-  createAppLogo();
-  createSearchBar();
-  createMediaTypeFilter();
-  createBottomControls();
-  const controlsRight = createControlsRight();
-  createViewMenu(controlsRight);
-  createSortPill(controlsRight);
-  if (state.folders.length > 0) createFolderPill(controlsRight);
-  createExportMenu(controlsRight);
-  createThemeToggle(controlsRight);
-  const userPillReady = window.electronAPI?.isElectron
-    ? createUserPill(controlsRight)
-    : null;
-
-  // Let the browser paint the chrome before we block the main thread with
-  // renderGrid.
+  // Let the browser paint before we block the main thread with renderGrid.
   await new Promise((r) => requestAnimationFrame(r));
 
   renderGrid();

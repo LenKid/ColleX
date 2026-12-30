@@ -1,11 +1,11 @@
 // --- Grid rendering: masonry, card, and list views ---
 
-import { state, CONFIG, dom, resetVisibleCount } from './state.js';
+import { state, CONFIG, dom, resetVisibleCount, saveViewState } from './state.js';
 import { buildCardHtml, buildListItemHtml, addCardActions, buildShareButton, buildRemoveBookmarkButton } from './card.js';
 import { loadOgCard, mediaHeight } from './media.js';
 import { selectState, toggleCardSelected } from './select.js';
 import { openLightbox } from './lightbox.js';
-import { primaryLinkFor } from './helpers.js';
+import { primaryLinkFor, updateResultsCount } from './helpers.js';
 import { setGridEl, enqueueVideo } from './video-queue.js';
 
 // Wire the link-preview thumbnail so clicking it opens the lightbox instead
@@ -524,8 +524,16 @@ export const applyFilters = (keepPage = false) => {
   state.filteredBookmarks = results;
   resetVisibleCount(keepPage);
 
-  const badge = document.getElementById("results-count");
-  if (badge) badge.textContent = results.length;
+  updateResultsCount(results.length);
+};
+
+// Cap columns by available width so phone windows never squeeze cards into
+// unreadable slivers even when the user saved a high column preference.
+const effectiveColumns = () => {
+  const width = dom.grid.clientWidth || window.innerWidth;
+  const minColWidth = 240;
+  const maxByWidth = Math.max(1, Math.floor((width + CONFIG.GAP) / (minColWidth + CONFIG.GAP)));
+  return Math.min(CONFIG.COLS, maxByWidth);
 };
 
 // --- Masonry layout ---
@@ -538,7 +546,7 @@ const masonryColumnWidth = (colCount, gap) => {
 };
 
 const renderMasonryItems = (bookmarks, target, sharedVideoObserver) => {
-  const colCount = CONFIG.COLS;
+  const colCount = effectiveColumns();
   const gap = CONFIG.GAP;
   const colWidth = masonryColumnWidth(colCount, gap);
 
@@ -626,7 +634,7 @@ const renderMasonry = (sharedVideoObserver) => {
 const renderCardGrid = (sharedVideoObserver) => {
   dom.grid.className = "grid-cards";
 
-  const colCount = CONFIG.COLS;
+  const colCount = effectiveColumns();
   dom.grid.style.setProperty("--card-cols", colCount);
 
   const sliceStart = state.paginationMode === "paged" ? (state.currentPage - 1) * state.pageSize : 0;
@@ -869,6 +877,47 @@ const renderPageBar = () => {
   dom.grid.classList.add("has-page-bar");
 };
 
+const renderEmptyState = () => {
+  if (state.filteredBookmarks.length > 0) return;
+
+  const isEmptyLibrary = state.allBookmarks.length === 0;
+  const el = document.createElement("div");
+  el.className = "empty-state";
+  el.setAttribute("role", "status");
+  el.innerHTML = isEmptyLibrary
+    ? `<svg class="empty-state-icon" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 9h8M8 13h5"/></svg>
+       <h2>Your library is empty</h2>
+       <p>Sync your X bookmarks to start building your visual library.</p>`
+    : `<svg class="empty-state-icon" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/><line x1="8.5" y1="11" x2="13.5" y2="11"/></svg>
+       <h2>No matching bookmarks</h2>
+       <p>Try another search or clear the active filters.</p>
+       <button type="button" class="empty-state-clear">Clear filters</button>`;
+
+  const clearBtn = el.querySelector(".empty-state-clear");
+  if (clearBtn) {
+    clearBtn.addEventListener("click", () => {
+      state.activeSearch = "";
+      state.activeMediaType = "all";
+      state.activeFolder = "All";
+      const input = document.getElementById("search-input");
+      if (input) input.value = "";
+      const searchClear = document.getElementById("search-clear");
+      if (searchClear) {
+        searchClear.style.opacity = "0";
+        searchClear.style.pointerEvents = "none";
+      }
+      document.querySelectorAll(".media-filter-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.type === "all");
+      });
+      const folderLabel = document.getElementById("folder-pill-label");
+      if (folderLabel) folderLabel.textContent = "All";
+      saveViewState();
+      rebuildGrid(false);
+    });
+  }
+  dom.grid.appendChild(el);
+};
+
 export const renderGrid = () => {
   dom.grid.innerHTML = "";
   dom.grid.className = "";
@@ -895,6 +944,7 @@ export const renderGrid = () => {
   renderPageBar();
 
   updateSentinel();
+  renderEmptyState();
 
   dom.viewport.scrollTop = 0;
   scheduleDateRailRefresh();

@@ -1,6 +1,6 @@
 // --- Card building: HTML generation & action buttons ---
 
-import { escapeHtml, hostnameOf, DL_ICON, COPY_ICON, SHARE_ICON, UNBOOKMARK_ICON } from './helpers.js';
+import { escapeHtml, hostnameOf, updateResultsCount, showToast, DL_ICON, COPY_ICON, SHARE_ICON, UNBOOKMARK_ICON } from './helpers.js';
 import { buildMediaHtml, downloadImage, copyImageToClipboard, bookmarkFilename, mediaDownloadUrl, triggerAnchorDownload, bookmarksToZip } from './media.js';
 import { startDownload } from './downloads.js';
 import { state } from './state.js';
@@ -208,8 +208,7 @@ const removeBookmarkLocally = (id) => {
   state.allBookmarks = state.allBookmarks.filter((bm) => !sameId(bm));
   state.filteredBookmarks = state.filteredBookmarks.filter((bm) => !sameId(bm));
 
-  const badge = document.getElementById("results-count");
-  if (badge) badge.textContent = state.filteredBookmarks.length;
+  updateResultsCount(state.filteredBookmarks.length);
 };
 
 export const buildRemoveBookmarkButton = (bm, { onRemoved } = {}) => {
@@ -221,14 +220,7 @@ export const buildRemoveBookmarkButton = (bm, { onRemoved } = {}) => {
 
   const originalHtml = btn.innerHTML;
 
-  btn.addEventListener("click", async (e) => {
-    e.stopPropagation();
-    if (btn.disabled) return;
-
-    const author = bm.authorHandle ? `@${bm.authorHandle}` : "this post";
-    const ok = window.confirm(`Remove this post by ${author} from your bookmarks?`);
-    if (!ok) return;
-
+  const performRemove = async () => {
     btn.disabled = true;
     btn.classList.add("card-action-btn--busy");
     btn.innerHTML = `<span class="action-spinner" aria-hidden="true"></span>`;
@@ -259,8 +251,21 @@ export const buildRemoveBookmarkButton = (bm, { onRemoved } = {}) => {
       btn.classList.remove("card-action-btn--busy");
       btn.innerHTML = originalHtml;
       btn.disabled = false;
-      window.alert(`Could not remove bookmark: ${err.message}`);
+      showToast(`Could not remove bookmark: ${err.message}`, { tone: "error" });
     }
+  };
+
+  btn.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    if (btn.disabled) return;
+
+    const author = bm.authorHandle ? `@${bm.authorHandle}` : "this post";
+    showToast(`Remove this post by ${author} from your bookmarks?`, {
+      tone: "confirm",
+      sticky: true,
+      actionLabel: "Remove",
+      onAction: performRemove,
+    });
   });
 
   return btn;
