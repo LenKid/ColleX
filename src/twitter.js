@@ -3,7 +3,9 @@
 const https = require("https");
 const fs = require("fs");
 const path = require("path");
-const { loadCredentials } = require("./credentials");
+const { loadCredentials, readRawCredentials, saveCredentials } = require("./credentials");
+const { collectBundleUrls, extractChunkUrlsFromJs, variablesForDeleteOperation } = require("./auth-capture");
+const { withProxyOptions } = require("./proxy");
 
 // Fallback bearer token (public, embedded in Twitter's JS bundle)
 const FALLBACK_BEARER =
@@ -55,7 +57,7 @@ const GRAPHQL_FEATURES = {
 };
 
 function makeHeaders({ bearerToken, ct0, authToken }) {
-  const bearer = bearerToken.startsWith("Bearer ") ? bearerToken : `Bearer ${bearerToken}`;
+  const bearer = bearerToken.startsWith("Bearer ") ? bearerToken : `Bearer ${bearerToken || FALLBACK_BEARER}`;
   return {
     authorization: bearer,
     "x-csrf-token": ct0,
@@ -86,9 +88,34 @@ const FOLDER_TIMELINE_QUERY_ID = "LML09uXDwh87F1zd7pbf2w";
 // TweetDetail queryId — rotates too. Failure bubbles to /thread as a 502 and
 // the UI hides the "Show thread" state.
 const TWEET_DETAIL_QUERY_ID = "nBS-WpgA6ZG0CyNHD517JQ";
-const DELETE_BOOKMARK_QUERY_ID = "Wlmlj2-xzyS1GN3a6cj-mQ";
 
-function fetchGraphQL(creds, queryId, operation, variables) {
+// Legacy persisted operations still served by X's backend even though the
+// x-web Relay client migrated to new operation names. Known IDs below are
+// verified at runtime against the user's account before being trusted.
+const DELETE_BOOKMARK_QUERY_ID = "Wlmlj2-xzyS1GN3a6cj-mQ";
+const BOOKMARK_DELETE_QUERY_ID = "jTTS9lZmxUq-eYwmY8pHiA";
+const BOOKMARKS_QUERY_ID_CANDIDATES = ["-o3LMml9J5Q8INq3-2dxlw"];
+
+const BOOKMARKS_PROBE_VARIABLES = {
+  count: 1,
+  includePromotedContent: false,
+  withClientEventToken: false,
+  withBirdwatchNotes: false,
+  withVoice: true,
+  withV2Timeline: true,
+};
+
+function isRetryableQueryError(err) {
+  if (!err) return false;
+  return (
+    err.status === 404 ||
+    err.status === 422 ||
+    err.graphqlCode === "GRAPHQL_VALIDATION_FAILED" ||
+    /Query not found/i.test(err.message || "")
+  );
+}
+
+function fetchGraphQL(creds, queryId, operation, variables, { timeoutMs = 30000 } = {}) {
   return new Promise((resolve, reject) => {
     const params = new URLSearchParams({
       variables: JSON.stringify(variables),
@@ -97,26 +124,70 @@ function fetchGraphQL(creds, queryId, operation, variables) {
     const url = `https://x.com/i/api/graphql/${queryId}/${operation}?${params}`;
     const headers = makeHeaders(creds);
 
-    const req = https.get(url, { headers, timeout: 30000 }, (res) => {
+    console.log(`[twitter] GET GraphQL ${operation} (queryId: ${queryId})`);
+
+    const req = https.get(url, withProxyOptions(url, { headers, timeout: timeoutMs }), (res) => {
       let body = "";
       res.setEncoding("utf8");
       res.on("data", (c) => { body += c; });
       res.on("end", () => {
+        let json = null;
+        try { json = body ? JSON.parse(body) : {}; } catch {}
+
         if (res.statusCode === 429) {
-          reject(Object.assign(new Error("Rate limited"), { status: 429 }));
+          const resetSec = Number(res.headers?.["x-rate-limit-reset"]) || null;
+          const retryAfterSec = Number(res.headers?.["retry-after"]) || null;
+          let retryAfterMs = null;
+          if (retryAfterSec) retryAfterMs = retryAfterSec * 1000;
+          else if (resetSec) retryAfterMs = Math.max(0, resetSec * 1000 - Date.now()) + 1500;
+          reject(Object.assign(new Error("Rate limited"), {
+            status: 429,
+            retryAfterMs,
+            rateLimitReset: resetSec,
+          }));
           return;
         }
         if (res.statusCode === 401 || res.statusCode === 403) {
           reject(Object.assign(new Error("Authentication expired — please re-login"), { status: res.statusCode }));
           return;
         }
-        try { resolve(JSON.parse(body)); }
-        catch (e) { reject(new Error(`JSON parse failed (${res.statusCode}): ${body.slice(0, 300)}`)); }
+        if (!json) {
+          reject(new Error(`JSON parse failed (${res.statusCode}): ${body.slice(0, 300)}`));
+          return;
+        }
+
+        const firstError = Array.isArray(json.errors) ? json.errors[0] : null;
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          const msg = firstError?.message || json.message || `HTTP ${res.statusCode}`;
+          reject(Object.assign(new Error(`GraphQL ${operation} failed: ${msg}`), {
+            status: res.statusCode,
+            graphqlCode: firstError?.extensions?.code,
+          }));
+          return;
+        }
+        // 2xx with only errors and no data is still a failed query (e.g. 404-style
+        // "Query not found" or GRAPHQL_VALIDATION_FAILED wrapped in 200).
+        if (firstError && !json.data) {
+          reject(Object.assign(new Error(`GraphQL ${operation} error: ${firstError.message || "unknown error"}`), {
+            status: res.statusCode,
+            graphqlCode: firstError.extensions?.code || firstError.code,
+          }));
+          return;
+        }
+
+        resolve(json);
       });
     });
 
-    req.on("error", reject);
-    req.on("timeout", () => { req.destroy(); reject(new Error("Request timed out")); });
+    req.on("error", (err) => {
+      console.error(`[twitter] Network error on ${operation}:`, err.message);
+      reject(err);
+    });
+    req.on("timeout", () => {
+      console.error(`[twitter] Request timeout on ${operation}`);
+      req.destroy();
+      reject(new Error("Request timed out"));
+    });
   });
 }
 
@@ -131,9 +202,10 @@ function postGraphQL(creds, queryId, operation, variables) {
       "content-length": Buffer.byteLength(body),
     };
 
+    const url = `https://x.com/i/api/graphql/${queryId}/${operation}`;
     const req = https.request(
-      `https://x.com/i/api/graphql/${queryId}/${operation}`,
-      { method: "POST", headers, timeout: 30000 },
+      url,
+      withProxyOptions(url, { method: "POST", headers, timeout: 30000 }),
       (res) => {
         let raw = "";
         res.setEncoding("utf8");
@@ -151,11 +223,17 @@ function postGraphQL(creds, queryId, operation, variables) {
           try { json = raw ? JSON.parse(raw) : {}; }
           catch { reject(new Error(`JSON parse failed (${res.statusCode}): ${raw.slice(0, 300)}`)); return; }
           if (res.statusCode < 200 || res.statusCode >= 300) {
-            reject(Object.assign(new Error(json?.errors?.[0]?.message || `GraphQL mutation failed (${res.statusCode})`), { status: res.statusCode }));
+            reject(Object.assign(new Error(json?.errors?.[0]?.message || json?.message || `GraphQL mutation failed (${res.statusCode})`), {
+              status: res.statusCode,
+              graphqlCode: json?.errors?.[0]?.extensions?.code,
+            }));
             return;
           }
           if (Array.isArray(json?.errors) && json.errors.length > 0) {
-            reject(new Error(json.errors[0]?.message || "GraphQL mutation failed"));
+            reject(Object.assign(new Error(json.errors[0]?.message || "GraphQL mutation failed"), {
+              status: 200,
+              graphqlCode: json.errors[0]?.extensions?.code,
+            }));
             return;
           }
           resolve(json);
@@ -170,13 +248,13 @@ function postGraphQL(creds, queryId, operation, variables) {
   });
 }
 
-function fetchText(url, headers, maxBytes = 5 * 1024 * 1024) {
+function fetchText(url, headers, maxBytes = 5 * 1024 * 1024, timeoutMs = 20000) {
   return new Promise((resolve, reject) => {
-    const req = https.get(url, { headers, timeout: 20000 }, (res) => {
+    const req = https.get(url, withProxyOptions(url, { headers, timeout: timeoutMs }), (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
         const nextUrl = new URL(res.headers.location, url).href;
-        fetchText(nextUrl, headers, maxBytes).then(resolve, reject);
+        fetchText(nextUrl, headers, maxBytes, timeoutMs).then(resolve, reject);
         return;
       }
       if (res.statusCode < 200 || res.statusCode >= 300) {
@@ -203,72 +281,378 @@ function fetchText(url, headers, maxBytes = 5 * 1024 * 1024) {
   });
 }
 
+// Parse top-level `key: value` entries of an object literal body (starting after
+// the opening `{` and ending before its matching `}`). Skips nested objects and
+// quoted strings so `metadata:{id:...}` is never confused with top-level `id`.
+function parseTopLevelProps(body) {
+  const props = {};
+  let i = 0;
+  const n = body.length;
+
+  const skipWsAndCommas = () => {
+    while (i < n && (/\s/.test(body[i]) || body[i] === ",")) i++;
+  };
+
+  while (i < n) {
+    skipWsAndCommas();
+    if (i >= n) break;
+
+    let key = null;
+    if (body[i] === '"' || body[i] === "'" || body[i] === "`") {
+      const q = body[i++];
+      let buf = "";
+      while (i < n && body[i] !== q) {
+        if (body[i] === "\\" && i + 1 < n) { buf += body[i + 1]; i += 2; }
+        else { buf += body[i++]; }
+      }
+      i++; // closing quote
+      key = buf;
+    } else {
+      const m = body.slice(i).match(/^[$A-Za-z_][$\w]*/);
+      if (!m) { i++; continue; }
+      key = m[0];
+      i += m[0].length;
+    }
+
+    while (i < n && /\s/.test(body[i])) i++;
+    if (body[i] !== ":") {
+      while (i < n && body[i] !== ",") i++;
+      continue;
+    }
+    i++; // ':'
+    while (i < n && /\s/.test(body[i])) i++;
+
+    if (body[i] === '"' || body[i] === "'" || body[i] === "`") {
+      const q = body[i++];
+      let buf = "";
+      while (i < n && body[i] !== q) {
+        if (body[i] === "\\" && i + 1 < n) { buf += body[i + 1]; i += 2; }
+        else { buf += body[i++]; }
+      }
+      i++; // closing quote
+      props[key] = buf;
+    } else {
+      // Skip a non-string value (number, boolean, null, object, array)
+      let depth = 0;
+      while (i < n) {
+        const ch = body[i];
+        if (ch === "{") depth++;
+        else if (ch === "}") { if (depth === 0) break; depth--; }
+        if (ch === "," && depth === 0) break;
+        i++;
+      }
+    }
+  }
+
+  return props;
+}
+
+// Extracts every balanced `params:{...}` object literal from compiled Relay code.
+function extractRelayParamsBlocks(source) {
+  const out = [];
+  const re = /\bparams\s*:\s*\{/g;
+  let m;
+  while ((m = re.exec(source)) !== null) {
+    let i = re.lastIndex;
+    const start = i;
+    let depth = 1;
+    while (i < source.length && depth > 0) {
+      const ch = source[i];
+      if (ch === '"' || ch === "'" || ch === "`") {
+        const q = ch;
+        i++;
+        while (i < source.length && source[i] !== q) {
+          if (source[i] === "\\") i++;
+          i++;
+        }
+        i++;
+        continue;
+      }
+      if (ch === "{") depth++;
+      else if (ch === "}") depth--;
+      i++;
+    }
+    if (depth === 0) {
+      out.push(source.slice(start, i - 1));
+      re.lastIndex = i;
+    }
+  }
+  return out;
+}
+
+// Supports both legacy web client (queryId + operationName) and the x-web
+// Relay persisted-query format:
+//   params:{id:`<queryId>`,metadata:{...},name:`<Operation>`,operationKind:`query`,text:null}
 function extractOperationQueryId(source, operation) {
+  if (typeof source !== "string" || !source) return null;
+
+  for (const block of extractRelayParamsBlocks(source)) {
+    const props = parseTopLevelProps(block);
+    if (props.name === operation && typeof props.id === "string" && props.id) {
+      return props.id;
+    }
+  }
+
   const escaped = operation.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const Q = '["\'`]';
   const patterns = [
-    new RegExp(`queryId["']?\\s*[:=]\\s*["']([^"']+)["'][\\s\\S]{0,500}?operationName["']?\\s*[:=]\\s*["']${escaped}["']`),
-    new RegExp(`operationName["']?\\s*[:=]\\s*["']${escaped}["'][\\s\\S]{0,500}?queryId["']?\\s*[:=]\\s*["']([^"']+)["']`),
-    new RegExp(`["']${escaped}["']\\s*,\\s*queryId\\s*:\\s*["']([^"']+)["']`),
-    new RegExp(`queryId\\s*:\\s*["']([^"']+)["']\\s*,\\s*operationName\\s*:\\s*["']${escaped}["']`),
+    new RegExp(`queryId["'\`]?\\s*[:=]\\s*${Q}([^"'\`]+)${Q}[\\s\\S]{0,500}?operationName["'\`]?\\s*[:=]\\s*${Q}${escaped}${Q}`),
+    new RegExp(`operationName["'\`]?\\s*[:=]\\s*${Q}${escaped}${Q}[\\s\\S]{0,500}?queryId["'\`]?\\s*[:=]\\s*${Q}([^"'\`]+)${Q}`),
+    new RegExp(`${Q}${escaped}${Q}\\s*,\\s*queryId\\s*:\\s*${Q}([^"'\`]+)${Q}`),
   ];
   for (const pattern of patterns) {
     const match = source.match(pattern);
-    if (match?.[1]) return match[1];
+    if (match?.[1] && match[1] !== "null") return match[1];
   }
   return null;
 }
 
-async function discoverOperationQueryId(creds, operation) {
+// Crawl X's ESM bundles (modulepreload links, routeChunkHrefs in __INITIAL_DATA__,
+// and nested ./chunk.js / assets/chunk.js imports) to find an operation's queryId.
+async function discoverOperationQueryId(creds, operation, { maxFetches = 90, timeoutMs = 25000 } = {}) {
   const headers = makeHeaders(creds);
   headers.accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
 
-  const html = await fetchText("https://x.com/i/bookmarks", headers, 2 * 1024 * 1024);
-  const fromHtml = extractOperationQueryId(html, operation);
-  if (fromHtml) return fromHtml;
-
-  const scriptUrls = [...html.matchAll(/<script[^>]+src=["']([^"']+\.js)["']/g)]
-    .map((m) => new URL(m[1], "https://x.com").href);
-
-  const likelyFirst = [
-    ...scriptUrls.filter((url) => /main|ondemand|loader|app/i.test(url)),
-    ...scriptUrls.filter((url) => !/main|ondemand|loader|app/i.test(url)),
-  ];
-
-  for (const scriptUrl of likelyFirst.slice(0, 80)) {
+  const deadline = Date.now() + timeoutMs;
+  let seedUrls = [];
+  for (const pageUrl of ["https://x.com/saved", "https://x.com/i/history", "https://x.com/i/bookmarks"]) {
     try {
-      const js = await fetchText(scriptUrl, { ...headers, accept: "*/*" }, 8 * 1024 * 1024);
-      const found = extractOperationQueryId(js, operation);
-      if (found) return found;
+      const html = await fetchText(pageUrl, headers, 2 * 1024 * 1024, Math.min(10000, Math.max(1000, deadline - Date.now())));
+      const fromHtml = extractOperationQueryId(html, operation);
+      if (fromHtml) return fromHtml;
+      const urls = collectBundleUrls(html, pageUrl);
+      if (urls.length > seedUrls.length) seedUrls = urls;
     } catch {}
+    if (seedUrls.length) break;
+  }
+  if (!seedUrls.length) return null;
+
+  const queue = [
+    ...seedUrls.filter((u) => /entry-client|startup|main|ondemand/i.test(u)),
+    ...seedUrls.filter((u) => !/entry-client|startup|main|ondemand/i.test(u)),
+  ];
+  const queued = new Set(queue);
+  const visited = new Set();
+  let foundId = null;
+
+  async function worker() {
+    while (!foundId && queue.length && visited.size < maxFetches && Date.now() < deadline) {
+      const url = queue.shift();
+      if (visited.has(url)) continue;
+      visited.add(url);
+      try {
+        const js = await fetchText(url, { ...headers, accept: "*/*" }, 8 * 1024 * 1024, Math.min(8000, Math.max(1000, deadline - Date.now())));
+        if (foundId) return;
+        const found = extractOperationQueryId(js, operation);
+        if (found) { foundId = found; return; }
+        for (const dep of extractChunkUrlsFromJs(js, url)) {
+          if (!visited.has(dep) && !queued.has(dep)) {
+            queued.add(dep);
+            // Prioritize startup/entry chunks, which link to the rest of the graph
+            if (/startup/i.test(dep)) queue.unshift(dep);
+            else queue.push(dep);
+          }
+        }
+      } catch {}
+    }
   }
 
+  await Promise.all(Array.from({ length: 6 }, () => worker()));
+  return foundId;
+}
+
+let verifiedBookmarksCache = { authToken: "", queryId: "", expiresAt: 0 };
+const BOOKMARKS_CACHE_TTL_MS = 10 * 60 * 1000;
+
+function cacheVerifiedBookmarksQueryId(authToken, queryId) {
+  verifiedBookmarksCache = { authToken: authToken || "", queryId, expiresAt: Date.now() + BOOKMARKS_CACHE_TTL_MS };
+}
+
+function invalidateBookmarksQueryIdCache(queryId) {
+  if (verifiedBookmarksCache.queryId === queryId) {
+    verifiedBookmarksCache = { authToken: "", queryId: "", expiresAt: 0 };
+  }
+}
+
+function persistBookmarksQueryId(dataDir, creds, queryId) {
+  creds.queryId = queryId;
+  creds.queryIds = { ...(creds.queryIds || {}), Bookmarks: queryId };
+  if (!dataDir) return;
+  try {
+    const onDisk = readRawCredentials(dataDir);
+    saveCredentials(dataDir, {
+      ...creds,
+      lastSyncAt: onDisk.lastSyncAt ?? creds.lastSyncAt,
+      userHandle: creds.userHandle || onDisk.userHandle,
+      userName: creds.userName || onDisk.userName,
+      userAvatar: creds.userAvatar || onDisk.userAvatar,
+      queryId,
+      queryIds: { ...(creds.queryIds || {}), ...(onDisk.queryIds || {}), Bookmarks: queryId },
+    });
+  } catch (e) {
+    console.warn("[twitter] Could not persist resolved Bookmarks queryId:", e.message);
+  }
+}
+
+// Finds a Bookmarks queryId that actually returns bookmark_timeline_v2 for this
+// account. Never trusts an arbitrary operation's queryId (which causes X's
+// 404 {"message":"Query not found"} on /Bookmarks).
+async function resolveBookmarksQueryId(creds, dataDir, {
+  preferredQueryId = null,
+  exclude = [],
+  force = false,
+  timeoutMs = 10000,
+  allowDiscovery = true,
+  probeRetries = 3,
+  onError = null,
+} = {}) {
+  const excluded = new Set(exclude.filter(Boolean));
+
+  if (!force && verifiedBookmarksCache.queryId &&
+      verifiedBookmarksCache.authToken === (creds.authToken || "") &&
+      verifiedBookmarksCache.expiresAt > Date.now() &&
+      !excluded.has(verifiedBookmarksCache.queryId)) {
+    return verifiedBookmarksCache.queryId;
+  }
+
+  const rawCandidates = [
+    preferredQueryId,
+    creds.queryIds?.Bookmarks,
+    creds.queryId,
+    ...BOOKMARKS_QUERY_ID_CANDIDATES,
+  ];
+  const candidates = [...new Set(rawCandidates.filter((q) => typeof q === "string" && q.length > 0))].filter((q) => !excluded.has(q));
+
+  let lastErr = null;
+  const probeCandidates = async () => {
+    for (const queryId of candidates) {
+      try {
+        const json = await fetchGraphQL(creds, queryId, "Bookmarks", BOOKMARKS_PROBE_VARIABLES, { timeoutMs });
+        if (json?.data?.bookmark_timeline_v2) {
+          persistBookmarksQueryId(dataDir, creds, queryId);
+          cacheVerifiedBookmarksQueryId(creds.authToken, queryId);
+          return queryId;
+        }
+        console.warn(`[twitter] Bookmarks candidate ${queryId} returned unexpected payload shape`);
+      } catch (err) {
+        lastErr = err;
+        console.warn(`[twitter] Bookmarks candidate ${queryId} failed (${err.status || "network"}): ${err.message}`);
+        if (err.status === 429 || err.status === 401 || err.status === 403) throw err;
+      }
+    }
+    return null;
+  };
+
+  // X's persisted-query registry can briefly return 404 "Query not found" at
+  // edge nodes during a rollout. Retry the known-good candidates with a short
+  // pause before falling back to bundle discovery or failing the sync.
+  for (let round = 0; round < probeRetries; round++) {
+    const found = await probeCandidates();
+    if (found) return found;
+    if (round + 1 < probeRetries && candidates.length) {
+      await sleep(700 + jitter(0, 500));
+    }
+  }
+
+  if (allowDiscovery) {
+    try {
+      const discovered = await discoverOperationQueryId(creds, "Bookmarks");
+      if (discovered && !excluded.has(discovered) && !candidates.includes(discovered)) {
+        const json = await fetchGraphQL(creds, discovered, "Bookmarks", BOOKMARKS_PROBE_VARIABLES, { timeoutMs });
+        if (json?.data?.bookmark_timeline_v2) {
+          persistBookmarksQueryId(dataDir, creds, discovered);
+          cacheVerifiedBookmarksQueryId(creds.authToken, discovered);
+          return discovered;
+        }
+      }
+    } catch (err) {
+      if (err.status === 429 || err.status === 401 || err.status === 403) throw err;
+      lastErr = err;
+      console.warn("[twitter] Bookmarks discovery fallback failed:", err.message);
+    }
+    // Discovery no longer declares the legacy `Bookmarks` operation in x-web,
+    // so give the known candidates one more chance after the discovery window.
+    const retry = await probeCandidates();
+    if (retry) return retry;
+  }
+
+  if (typeof onError === "function" && lastErr) onError(lastErr);
   return null;
 }
 
 async function getOperationQueryId(creds, dataDir, operation) {
+  if (operation === "Bookmarks") {
+    return resolveBookmarksQueryId(creds, dataDir);
+  }
+
   const stored =
     creds.queryIds?.[operation] ||
-    (operation === "DeleteBookmark" ? creds.deleteBookmarkQueryId : null) ||
-    (operation === "DeleteBookmark" ? DELETE_BOOKMARK_QUERY_ID : null);
+    (operation === "DeleteBookmark" ? creds.deleteBookmarkQueryId : null);
   if (stored) return stored;
 
   const discovered = await discoverOperationQueryId(creds, operation);
-  if (!discovered) return null;
+  if (discovered) {
+    if (dataDir) {
+      try {
+        const onDisk = readRawCredentials(dataDir);
+        saveCredentials(dataDir, {
+          ...onDisk,
+          ...creds,
+          lastSyncAt: onDisk.lastSyncAt ?? creds.lastSyncAt,
+          queryIds: { ...(onDisk.queryIds || {}), ...(creds.queryIds || {}), [operation]: discovered },
+        });
+      } catch {}
+    }
+    return discovered;
+  }
 
-  try {
-    const { saveCredentials } = require("./credentials");
-    saveCredentials(dataDir, {
-      ...creds,
-      queryIds: { ...(creds.queryIds || {}), [operation]: discovered },
-      ...(operation === "DeleteBookmark" ? { deleteBookmarkQueryId: discovered } : {}),
-    });
-  } catch {}
-
-  return discovered;
+  if (operation === "DeleteBookmark") return DELETE_BOOKMARK_QUERY_ID;
+  return null;
 }
 
-const fetchPage = (creds, variables) =>
-  fetchGraphQL(creds, creds.queryId, "Bookmarks", variables);
+const fetchPage = async (creds, variables, dataDir) => {
+  const excluded = [];
+  let lastErr = null;
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let probeErr = null;
+    const queryId = await resolveBookmarksQueryId(creds, dataDir, {
+      exclude: excluded,
+      force: attempt > 0,
+      probeRetries: attempt === 0 ? 3 : 2,
+      onError: (err) => { probeErr = err; },
+    });
+    if (!queryId) {
+      if (probeErr && attempt < 2) {
+        await sleep(800 + jitter(0, 500));
+        continue;
+      }
+      const detail = probeErr?.message || lastErr?.message;
+      throw Object.assign(
+        new Error(detail
+          ? `Could not find a working Bookmarks query on X (${detail}). Please try Sync again later.`
+          : "Could not find a working Bookmarks query on X. Please try Sync again later."),
+        { status: probeErr?.status ?? lastErr?.status, graphqlCode: probeErr?.graphqlCode ?? lastErr?.graphqlCode }
+      );
+    }
+
+    try {
+      const json = await fetchGraphQL(creds, queryId, "Bookmarks", variables);
+      if (!json?.data?.bookmark_timeline_v2 && json?.errors?.length) {
+        throw Object.assign(new Error(json.errors[0]?.message || "Bookmarks query returned an error"), { status: 422 });
+      }
+      return json;
+    } catch (err) {
+      lastErr = err;
+      if (!isRetryableQueryError(err)) throw err;
+      console.warn(`[twitter] Bookmarks queryId ${queryId} failed mid-fetch — rotating candidate`);
+      excluded.push(queryId);
+      invalidateBookmarksQueryIdCache(queryId);
+    }
+  }
+
+  throw lastErr || new Error("Bookmarks request failed");
+};
 
 // Pull a normalized { title, description, url, image } out of X's card
 // binding_values (link preview). Card shapes vary (summary / summary_large_image /
@@ -518,7 +902,7 @@ function readBookmarksData(dataDir) {
   }
 }
 
-async function fetchAllPages(creds, onProgress, { stopAtIds = null } = {}) {
+async function fetchAllPages(creds, onProgress, { stopAtIds = null } = {}, dataDir) {
   let cursor = null;
   let page = 0;
   const all = [];
@@ -542,14 +926,30 @@ async function fetchAllPages(creds, onProgress, { stopAtIds = null } = {}) {
     let attempts = 0;
     while (attempts < 3) {
       try {
-        json = await fetchPage(creds, variables);
+        json = await fetchPage(creds, variables, dataDir);
         break;
       } catch (err) {
-        if (err.status === 429 && attempts < 2) {
-          const waitMs = 30000 * Math.pow(2, attempts) + jitter(0, 10000);
-          onProgress({ type: "progress", message: `Rate limited — waiting ${Math.round(waitMs / 1000)}s…`, count: all.length });
-          await sleep(waitMs);
-          attempts++;
+        if (err.status === 429) {
+          // X's GraphQL limits usually reset on a ~15 min window; blind 30s/60s
+          // retries inside that window only burn quota and extend the limit.
+          // Auto-retry only short burst windows; otherwise fail fast cleanly.
+          const resetMs = typeof err.retryAfterMs === "number" ? err.retryAfterMs : null;
+          if (resetMs !== null && resetMs > 60000) {
+            const mins = Math.max(1, Math.ceil(resetMs / 60000));
+            throw Object.assign(
+              new Error(`X rate limit reached on page ${page} (${all.length} fetched). Resets in ~${mins} min — your library was not changed. Try again after the reset.`),
+              { status: 429 }
+            );
+          }
+          if (attempts < 2) {
+            const backoff = 20000 * Math.pow(2, attempts) + jitter(0, 5000);
+            const sleepMs = resetMs !== null ? Math.max(2000, resetMs) : backoff;
+            onProgress({ type: "progress", message: `Rate limited — waiting ${Math.round(sleepMs / 1000)}s…`, count: all.length });
+            await sleep(sleepMs);
+            attempts++;
+          } else {
+            throw err;
+          }
         } else {
           throw err;
         }
@@ -676,7 +1076,8 @@ async function syncBookmarks(dataDir, onProgress, { mode = "incremental" } = {})
   const { tweets: rawTweets, reachedKnownBookmark, pages } = await fetchAllPages(
     creds,
     onProgress,
-    shouldFullSync ? {} : { stopAtIds: existingIds }
+    shouldFullSync ? {} : { stopAtIds: existingIds },
+    dataDir
   );
   const fetchedBookmarks = rawTweets.map(transformBookmark);
 
@@ -768,6 +1169,38 @@ async function fetchThread(creds, tweetId) {
   return tweets;
 }
 
+function buildDeleteBookmarkCandidates(creds) {
+  const candidates = [];
+  const push = (queryId, operation) => {
+    if (!queryId || typeof queryId !== "string") return;
+    candidates.push({ queryId, operation });
+  };
+
+  if (creds.queryIds?.BookmarkDelete) push(creds.queryIds.BookmarkDelete, "BookmarkDelete");
+  if (creds.queryIds?.DeleteBookmark) push(creds.queryIds.DeleteBookmark, "DeleteBookmark");
+
+  if (creds.deleteBookmarkQueryId) {
+    if (creds.deleteBookmarkOperation === "BookmarkDelete" || creds.deleteBookmarkOperation === "DeleteBookmark") {
+      push(creds.deleteBookmarkQueryId, creds.deleteBookmarkOperation);
+    } else {
+      // Unknown captured delete queryId — try modern variable shape, then legacy
+      push(creds.deleteBookmarkQueryId, creds.deleteBookmarkQueryId === DELETE_BOOKMARK_QUERY_ID ? "DeleteBookmark" : "BookmarkDelete");
+      push(creds.deleteBookmarkQueryId, creds.deleteBookmarkQueryId === DELETE_BOOKMARK_QUERY_ID ? "BookmarkDelete" : "DeleteBookmark");
+    }
+  }
+
+  push(BOOKMARK_DELETE_QUERY_ID, "BookmarkDelete");
+  push(DELETE_BOOKMARK_QUERY_ID, "DeleteBookmark");
+
+  const seen = new Set();
+  return candidates.filter((c) => {
+    const key = `${c.operation}:${c.queryId}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 async function removeBookmark(dataDir, tweetId) {
   const creds = loadCredentials(dataDir);
   if (!creds) {
@@ -775,43 +1208,127 @@ async function removeBookmark(dataDir, tweetId) {
   }
   if (!creds.bearerToken) creds.bearerToken = FALLBACK_BEARER;
 
-  const queryId = await getOperationQueryId(creds, dataDir, "DeleteBookmark");
-  if (!queryId) {
-    throw new Error("Could not find X DeleteBookmark mutation. Open X in the app and try re-login, then retry.");
+  const candidates = buildDeleteBookmarkCandidates(creds);
+  let lastErr = null;
+
+  for (const candidate of candidates) {
+    try {
+      const json = await postGraphQL(
+        creds,
+        candidate.queryId,
+        candidate.operation,
+        variablesForDeleteOperation(candidate.operation, tweetId)
+      );
+
+      // Persist the working mutation queryId + operation name for next time
+      try {
+        const onDisk = readRawCredentials(dataDir);
+        saveCredentials(dataDir, {
+          ...onDisk,
+          deleteBookmarkQueryId: candidate.queryId,
+          deleteBookmarkOperation: candidate.operation,
+          queryIds: { ...(onDisk.queryIds || {}), [candidate.operation]: candidate.queryId },
+        });
+      } catch {}
+
+      return json;
+    } catch (err) {
+      lastErr = err;
+      if (!isRetryableQueryError(err)) throw err;
+      console.warn(`[twitter] Delete mutation ${candidate.operation} (${candidate.queryId}) failed — trying fallback`);
+    }
   }
 
-  const json = await postGraphQL(creds, queryId, "DeleteBookmark", {
-    tweet_id: String(tweetId),
-  });
-
-  return json;
+  throw lastErr || new Error("Could not find a working X bookmark delete mutation.");
 }
 
-function fetchUserInfo(creds) {
-  return new Promise((resolve) => {
-    const headers = makeHeaders(creds);
-    const req = https.get(
-      "https://x.com/i/api/1.1/account/verify_credentials.json",
-      { headers, timeout: 10000 },
-      (res) => {
-        let body = "";
-        res.setEncoding("utf8");
-        res.on("data", (c) => { body += c; });
-        res.on("end", () => {
-          try {
-            const d = JSON.parse(body);
-            resolve({
-              userHandle: d.screen_name || null,
-              userName: d.name || null,
-              userAvatar: d.profile_image_url_https?.replace("_normal", "_bigger") || null,
-            });
-          } catch { resolve({}); }
-        });
+// X retired REST v1.1 verify_credentials.json (404 code 34). The current x-web
+// Relay client fetches the signed-in user via `viewerQuery` with its Relay
+// providedVariables flag. Verified live; never throws and never returns null
+// fields (so callers merging into credentials can't clobber saved user info).
+const VIEWER_QUERY_ID = "sUuqkmiut_Gy0VhiipdyZw";
+const VIEWER_PV_VARIABLE = "__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider";
+
+function getJsonSimple(url, headers, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, withProxyOptions(url, { headers, timeout: timeoutMs }), (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (c) => { body += c; });
+      res.on("end", () => {
+        let json = null;
+        try { json = body ? JSON.parse(body) : null; } catch {}
+        if (res.statusCode < 200 || res.statusCode >= 300 || !json) {
+          reject(Object.assign(new Error(`HTTP ${res.statusCode}`), { status: res.statusCode }));
+          return;
+        }
+        resolve(json);
+      });
+    });
+    req.on("error", reject);
+    req.on("timeout", () => { req.destroy(); reject(new Error("Request timed out")); });
+  });
+}
+
+async function fetchUserInfo(creds) {
+  const headers = makeHeaders(creds);
+
+  const viewerCandidates = [...new Set([creds?.queryIds?.viewerQuery, VIEWER_QUERY_ID].filter(Boolean))];
+  for (const qid of viewerCandidates) {
+    try {
+      const vars = { [VIEWER_PV_VARIABLE]: true };
+      const url = `https://x.com/i/api/graphql/${qid}/viewerQuery?variables=${encodeURIComponent(JSON.stringify(vars))}`;
+      const json = await getJsonSimple(url, headers, 8000);
+      const result = json?.data?.viewer?.user_results?.result;
+      const userHandle = result?.core?.screen_name || result?.legacy?.screen_name || "";
+      if (userHandle) {
+        const userName = result?.core?.name || result?.legacy?.name || userHandle;
+        const avatarRaw = result?.avatar?.image_url || result?.legacy?.profile_image_url_https || null;
+        return {
+          userHandle,
+          userName,
+          userAvatar: avatarRaw ? avatarRaw.replace("_normal", "_bigger") : null,
+        };
       }
-    );
-    req.on("error", () => resolve({}));
-    req.on("timeout", () => { req.destroy(); resolve({}); });
-  });
+    } catch {}
+  }
+
+  // Legacy fallback (harmless fast no-op if X keeps returning 404 code 34)
+  try {
+    const d = await getJsonSimple("https://x.com/i/api/1.1/account/verify_credentials.json", headers, 6000);
+    if (d && d.screen_name) {
+      return {
+        userHandle: d.screen_name,
+        userName: d.name || d.screen_name,
+        userAvatar: d.profile_image_url_https ? d.profile_image_url_https.replace("_normal", "_bigger") : null,
+      };
+    }
+  } catch {}
+
+  return {};
 }
 
-module.exports = { syncBookmarks, fetchUserInfo, fetchThread, removeBookmark };
+module.exports = {
+  syncBookmarks,
+  fetchUserInfo,
+  fetchThread,
+  removeBookmark,
+  FALLBACK_BEARER,
+  makeHeaders,
+  // Exported for login resolution and unit tests
+  fetchGraphQL,
+  postGraphQL,
+  fetchPage,
+  fetchAllPages,
+  fetchText,
+  parseTweet,
+  parseTimelineInstructions,
+  transformBookmark,
+  extractOperationQueryId,
+  discoverOperationQueryId,
+  getOperationQueryId,
+  resolveBookmarksQueryId,
+  isRetryableQueryError,
+  buildDeleteBookmarkCandidates,
+  BOOKMARKS_QUERY_ID_CANDIDATES,
+};
