@@ -93,6 +93,9 @@ body {
   min-width: 0;
   pointer-events: none;
 }
+#topbar > .media-filter {
+  pointer-events: auto;
+}
 #topbar .chrome-left > *,
 #topbar .controls-right > * {
   pointer-events: auto;
