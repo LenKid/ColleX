@@ -3,168 +3,126 @@ const assert = require("assert");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
-const { loadCredentials, saveCredentials, clearCredentials } = require("../src/credentials");
-
-// Create a temporary DATA_DIR for each test run
-const TEST_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "collex-test-"));
-const CREDENTIALS_FILE = path.join(TEST_DIR, "credentials.json");
-
-console.log("Test dir:", TEST_DIR);
+const { loadCredentials, readRawCredentials, saveCredentials, clearCredentials } = require("../src/credentials");
 
 let passed = 0;
 let failed = 0;
-const test = (name, fn) => {
-  try {
-    fn();
-    console.log("  ✓", name);
-    passed++;
-  } catch (e) {
-    console.error("  ✗", name);
-    console.error("    ", e.message);
-    failed++;
-  }
-};
+const tests = [];
+const test = (name, fn) => tests.push({ name, fn });
 
-// --- loadCredentials with no file ---
+const write = (dir, content) => fs.writeFileSync(path.join(dir, "credentials.json"), content, "utf8");
+
 test("loadCredentials returns null when file does not exist", () => {
-  const result = loadCredentials(TEST_DIR);
-  assert.strictEqual(result, null, "Expected null for missing file");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "collex-test-"));
+  try {
+    assert.strictEqual(loadCredentials(dir), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
-// --- loadCredentials with empty file ---
-test("loadCredentials returns null for empty file", () => {
-  fs.writeFileSync(CREDENTIALS_FILE, "", "utf8");
-  const result = loadCredentials(TEST_DIR);
-  assert.strictEqual(result, null, "Expected null for empty file");
+test("loadCredentials returns null for empty file and invalid JSON", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "collex-test-"));
+  try {
+    write(dir, "");
+    assert.strictEqual(loadCredentials(dir), null);
+    write(dir, "not json{");
+    assert.strictEqual(loadCredentials(dir), null);
+    write(dir, "[]");
+    assert.strictEqual(loadCredentials(dir), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
-// --- loadCredentials with invalid JSON ---
-test("loadCredentials returns null for invalid JSON", () => {
-  fs.writeFileSync(CREDENTIALS_FILE, "not json{", "utf8");
-  const result = loadCredentials(TEST_DIR);
-  assert.strictEqual(result, null, "Expected null for invalid JSON");
+test("loadCredentials requires bearerToken, ct0, authToken and a queryId", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "collex-test-"));
+  try {
+    write(dir, JSON.stringify({ ct0: "b", authToken: "c", queryId: "q" }));
+    assert.strictEqual(loadCredentials(dir), null, "bearerToken is mandatory");
+
+    write(dir, JSON.stringify({ bearerToken: "a", authToken: "c", queryId: "q" }));
+    assert.strictEqual(loadCredentials(dir), null, "ct0 is mandatory");
+
+    write(dir, JSON.stringify({ bearerToken: "a", ct0: "b", queryId: "q" }));
+    assert.strictEqual(loadCredentials(dir), null, "authToken is mandatory");
+
+    write(dir, JSON.stringify({ bearerToken: "a", ct0: "b", authToken: "c" }));
+    assert.strictEqual(loadCredentials(dir), null, "queryId is required");
+
+    write(dir, JSON.stringify({ bearerToken: "a", ct0: "b", authToken: "c", queryId: "" }));
+    assert.strictEqual(loadCredentials(dir), null, "empty queryId is rejected");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
-// --- loadCredentials with missing auth fields ---
-test("loadCredentials returns null when authToken missing", () => {
-  fs.writeFileSync(
-    CREDENTIALS_FILE,
-    JSON.stringify({ bearerToken: "a", ct0: "b", queryId: "c" }),
-    "utf8"
-  );
-  const result = loadCredentials(TEST_DIR);
-  assert.strictEqual(result, null, "authToken is mandatory");
+test("loadCredentials accepts queryIds.Bookmarks when legacy queryId is missing and normalizes it", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "collex-test-"));
+  try {
+    const creds = { bearerToken: "b", ct0: "c", authToken: "a", queryIds: { Bookmarks: "bm-qid" } };
+    saveCredentials(dir, creds);
+    const loaded = loadCredentials(dir);
+    assert.notStrictEqual(loaded, null);
+    assert.strictEqual(loaded.queryId, "bm-qid");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
-test("loadCredentials returns null when ct0 missing", () => {
-  fs.writeFileSync(
-    CREDENTIALS_FILE,
-    JSON.stringify({ bearerToken: "a", authToken: "b", queryId: "c" }),
-    "utf8"
-  );
-  const result = loadCredentials(TEST_DIR);
-  assert.strictEqual(result, null, "ct0 is mandatory");
+test("readRawCredentials returns partial JSON and never throws", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "collex-test-"));
+  try {
+    assert.deepStrictEqual(readRawCredentials(dir), {});
+    write(dir, JSON.stringify({ queryIds: { Bookmarks: "q1" }, lastSyncAt: "2026-12-01T00:00:00.000Z" }));
+    assert.deepStrictEqual(readRawCredentials(dir).queryIds, { Bookmarks: "q1" });
+    write(dir, "{broken");
+    assert.deepStrictEqual(readRawCredentials(dir), {});
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
-test("loadCredentials returns null when bearerToken missing", () => {
-  fs.writeFileSync(
-    CREDENTIALS_FILE,
-    JSON.stringify({ ct0: "a", authToken: "b", queryId: "c" }),
-    "utf8"
-  );
-  const result = loadCredentials(TEST_DIR);
-  assert.strictEqual(result, null, "bearerToken is mandatory");
+test("saveCredentials round-trips, preserves unknown fields and creates dirs", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "collex-test-"));
+  try {
+    const nested = path.join(dir, "a", "b", "c");
+    const creds = { bearerToken: "bt", ct0: "t0", authToken: "at", queryId: "qid", customField: "preserved" };
+    saveCredentials(nested, creds);
+    assert.deepStrictEqual(loadCredentials(nested), creds);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
-// --- THE KEY FIX: queryId is no longer required ---
-test("loadCredentials WORKS WITHOUT queryId (new behavior)", () => {
-  fs.writeFileSync(
-    CREDENTIALS_FILE,
-    JSON.stringify({ bearerToken: "bearer123", ct0: "ct0abc", authToken: "auth456" }),
-    "utf8"
-  );
-  const result = loadCredentials(TEST_DIR);
-  assert.notStrictEqual(result, null, "queryId is optional now — must load");
-  assert.strictEqual(result.bearerToken, "bearer123");
-  assert.strictEqual(result.ct0, "ct0abc");
-  assert.strictEqual(result.authToken, "auth456");
+test("clearCredentials removes the file and does not throw when missing", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "collex-test-"));
+  try {
+    saveCredentials(dir, { bearerToken: "b", ct0: "c", authToken: "a", queryId: "q" });
+    assert.strictEqual(loadCredentials(dir).queryId, "q");
+    clearCredentials(dir);
+    assert.strictEqual(loadCredentials(dir), null);
+    clearCredentials(dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
-test("loadCredentials works WITH queryId too", () => {
-  fs.writeFileSync(
-    CREDENTIALS_FILE,
-    JSON.stringify({
-      bearerToken: "bearer123",
-      ct0: "ct0abc",
-      authToken: "auth456",
-      queryId: "q789",
-    }),
-    "utf8"
-  );
-  const result = loadCredentials(TEST_DIR);
-  assert.notStrictEqual(result, null);
-  assert.strictEqual(result.queryId, "q789");
-});
+async function main() {
+  for (const { name, fn } of tests) {
+    try {
+      await fn();
+      console.log("  ✓", name);
+      passed++;
+    } catch (e) {
+      console.error("  ✗", name);
+      console.error("    ", e.message);
+      failed++;
+    }
+  }
+  console.log("");
+  console.log(`Credentials tests: ${passed} passed, ${failed} failed`);
+  process.exit(failed > 0 ? 1 : 0);
+}
 
-// --- saveCredentials ---
-test("saveCredentials writes valid JSON to disk", () => {
-  const creds = { bearerToken: "b", ct0: "c", authToken: "a" };
-  saveCredentials(TEST_DIR, creds);
-  const raw = fs.readFileSync(CREDENTIALS_FILE, "utf8");
-  const parsed = JSON.parse(raw);
-  assert.strictEqual(parsed.bearerToken, "b");
-  assert.strictEqual(parsed.ct0, "c");
-  assert.strictEqual(parsed.authToken, "a");
-});
-
-test("saveCredentials round-trips through loadCredentials", () => {
-  const creds = {
-    bearerToken: "bt",
-    ct0: "t0",
-    authToken: "at",
-    queryId: "qid",
-    userHandle: "someone",
-  };
-  saveCredentials(TEST_DIR, creds);
-  const loaded = loadCredentials(TEST_DIR);
-  assert.deepStrictEqual(loaded, creds);
-});
-
-test("saveCredentials preserves unknown fields", () => {
-  const creds = {
-    bearerToken: "bt",
-    ct0: "t0",
-    authToken: "at",
-    customField: "preserved",
-  };
-  saveCredentials(TEST_DIR, creds);
-  const loaded = loadCredentials(TEST_DIR);
-  assert.strictEqual(loaded.customField, "preserved");
-});
-
-// --- clearCredentials ---
-test("clearCredentials removes the file", () => {
-  saveCredentials(TEST_DIR, { bearerToken: "b", ct0: "c", authToken: "a" });
-  assert.ok(fs.existsSync(CREDENTIALS_FILE), "File should exist before clear");
-  clearCredentials(TEST_DIR);
-  assert.ok(!fs.existsSync(CREDENTIALS_FILE), "File should be gone after clear");
-  assert.strictEqual(loadCredentials(TEST_DIR), null);
-});
-
-test("clearCredentials does not throw when file is missing", () => {
-  clearCredentials(TEST_DIR); // no file — must not throw
-});
-
-// --- saveCredentials creates the directory if missing ---
-test("saveCredentials creates missing directories", () => {
-  const nested = path.join(TEST_DIR, "a", "b", "c");
-  saveCredentials(nested, { bearerToken: "b", ct0: "c", authToken: "a" });
-  const loaded = loadCredentials(nested);
-  assert.notStrictEqual(loaded, null);
-});
-
-// --- Summary ---
-console.log("");
-console.log(`Credentials tests: ${passed} passed, ${failed} failed`);
-fs.rmSync(TEST_DIR, { recursive: true, force: true });
-process.exit(failed > 0 ? 1 : 0);
+main();
