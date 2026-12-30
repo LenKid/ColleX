@@ -263,6 +263,62 @@ test("POST /bookmark/remove removes bookmark from disk only after remote mutatio
   }
 });
 
+test("GET /user-info lazily resolves missing user info via viewerQuery and persists it", async () => {
+  const dir = makeTempDir();
+  const creds = seedCreds(dir);
+  const mock = mockHttps((call) => {
+    if (call.url.includes("/viewerQuery")) {
+      return {
+        status: 200,
+        json: {
+          data: {
+            viewer: {
+              user_results: {
+                result: {
+                  core: { screen_name: "LazyUser", name: "Lazy Name" },
+                  avatar: { image_url: "https://pbs.twimg.com/profile_images/1/abc_normal.jpg" },
+                },
+              },
+            },
+          },
+        },
+      };
+    }
+    return { status: 404, json: { errors: [{ message: "not found" }] } };
+  });
+
+  const getJson = (port, route) =>
+    new Promise((resolve, reject) => {
+      http.get({ hostname: "127.0.0.1", port, path: route }, (res) => {
+        let raw = "";
+        res.on("data", (c) => { raw += c; });
+        res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(raw) }));
+      }).on("error", reject);
+    });
+
+  try {
+    await withServer(dir, async (port) => {
+      const r1 = await getJson(port, "/user-info");
+      assert.strictEqual(r1.status, 200);
+      assert.strictEqual(r1.body.handle, "LazyUser");
+      assert.strictEqual(r1.body.name, "Lazy Name");
+      assert.strictEqual(r1.body.avatar, "https://pbs.twimg.com/profile_images/1/abc_bigger.jpg");
+
+      const saved = JSON.parse(fs.readFileSync(path.join(dir, "credentials.json"), "utf8"));
+      assert.strictEqual(saved.userHandle, "LazyUser");
+      assert.strictEqual(saved.authToken, creds.authToken, "other credential fields preserved");
+
+      const callsBefore = mock.calls.length;
+      const r2 = await getJson(port, "/user-info");
+      assert.strictEqual(r2.body.handle, "LazyUser");
+      assert.strictEqual(mock.calls.length, callsBefore, "no extra network calls once persisted");
+    });
+  } finally {
+    mock.restore();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 async function main() {
   for (const { name, fn } of tests) {
     try {

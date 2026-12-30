@@ -711,14 +711,36 @@ function createServer(port, dataDir) {
 
     // User info endpoint
     if (parsed.pathname === "/user-info") {
-      const { loadCredentials } = require("./src/credentials");
+      const { loadCredentials, readRawCredentials, saveCredentials } = require("./src/credentials");
       const creds = loadCredentials(DATA_DIR);
       res.writeHead(200, { "Content-Type": "application/json" });
       if (!creds) { res.end(JSON.stringify(null)); return; }
+
+      let { userHandle, userName, userAvatar } = creds;
+      if (!userHandle) {
+        // Login-time viewerQuery can fail transiently; resolve on demand and
+        // persist so the UI shows the account without requiring a re-login.
+        const { fetchUserInfo } = require("./src/twitter");
+        const info = await Promise.race([
+          fetchUserInfo(creds).catch(() => ({})),
+          new Promise((resolve) => setTimeout(() => resolve({}), 8000)),
+        ]);
+        if (info.userHandle) {
+          userHandle = info.userHandle;
+          userName = info.userName;
+          userAvatar = info.userAvatar;
+          saveCredentials(DATA_DIR, {
+            ...readRawCredentials(DATA_DIR),
+            userHandle,
+            userName,
+            userAvatar,
+          });
+        }
+      }
       res.end(JSON.stringify({
-        handle: creds.userHandle || null,
-        name: creds.userName || null,
-        avatar: creds.userAvatar || null,
+        handle: userHandle || null,
+        name: userName || null,
+        avatar: userAvatar || null,
         lastSyncAt: creds.lastSyncAt || null,
       }));
       return;
