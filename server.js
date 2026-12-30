@@ -3,6 +3,7 @@ const https = require("https");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const { withProxyOptions } = require("./src/proxy");
 
 const MIME = {
   ".html": "text/html",
@@ -206,7 +207,7 @@ const _startDownload = (videoUrl, cacheDir, cachePath, tmpPath, teeRes) => {
   };
 
   const doFetch = (url) => {
-    const upstreamReq = https.get(url, { timeout: UPSTREAM_CONNECT_TIMEOUT_MS }, (upstream) => {
+    const upstreamReq = https.get(url, withProxyOptions(url, { timeout: UPSTREAM_CONNECT_TIMEOUT_MS }), (upstream) => {
       if (upstream.statusCode >= 300 && upstream.statusCode < 400 && upstream.headers.location) {
         upstream.resume();
         return doFetch(upstream.headers.location);
@@ -426,7 +427,7 @@ const passthroughRange = (videoUrl, range, res, redirects = 0) => {
 
   const upstreamReq = https.get(
     videoUrl,
-    { headers: { Range: range }, timeout: UPSTREAM_CONNECT_TIMEOUT_MS },
+    withProxyOptions(videoUrl, { headers: { Range: range }, timeout: UPSTREAM_CONNECT_TIMEOUT_MS }),
     (upstream) => {
       if (upstream.statusCode >= 300 && upstream.statusCode < 400 && upstream.headers.location) {
         upstream.resume();
@@ -527,13 +528,13 @@ const fetchOg = (rawUrl) =>
     const mod = targetUrl.protocol === "https:" ? https : http;
     const req = mod.get(
       rawUrl,
-      {
+      withProxyOptions(rawUrl, {
         headers: {
           "User-Agent": "Mozilla/5.0 (compatible; Twitterbot/1.0)",
           Accept: "text/html",
         },
         timeout: 5000,
-      },
+      }),
       (res) => {
         if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
           const redirected = new URL(res.headers.location, rawUrl).href;
@@ -649,7 +650,7 @@ function createServer(port, dataDir) {
 
       const IMAGE_TIMEOUT_MS = 15000;
       const doFetch = (url, redirects) => {
-        const req2 = https.get(url, { timeout: IMAGE_TIMEOUT_MS }, (upstream) => {
+        const req2 = https.get(url, withProxyOptions(url, { timeout: IMAGE_TIMEOUT_MS }), (upstream) => {
           if (upstream.statusCode >= 300 && upstream.statusCode < 400 && upstream.headers.location) {
             upstream.resume();
             if (redirects >= 3) { if (!clientClosed) { res.writeHead(502); res.end(); } return; }
@@ -802,6 +803,7 @@ function createServer(port, dataDir) {
       const { loadCredentials, saveCredentials } = require("./src/credentials");
       const creds = loadCredentials(DATA_DIR);
       const mode = parsed.searchParams.get("mode") === "full" ? "full" : "incremental";
+      console.log(`[server] /sync requested (mode: ${mode}, credentials present: ${!!creds})`);
 
       const sseHeaders = {
         "Content-Type": "text/event-stream",
@@ -815,6 +817,7 @@ function createServer(port, dataDir) {
         const minutesSince = (Date.now() - new Date(creds.lastSyncAt)) / 60000;
         if (minutesSince < 60) {
           const minutesLeft = Math.ceil(60 - minutesSince);
+          console.log(`[server] Sync rate limited. Try again in ${minutesLeft}m.`);
           res.writeHead(200, sseHeaders);
           res.write(`data: ${JSON.stringify({ type: "limit", minutesLeft })}\n\n`);
           res.end();
@@ -824,19 +827,29 @@ function createServer(port, dataDir) {
 
       res.writeHead(200, sseHeaders);
       const pingInterval = setInterval(() => res.write(":ping\n\n"), 15000);
-      const onProgress = (event) => res.write(`data: ${JSON.stringify(event)}\n\n`);
+      const onProgress = (event) => {
+        console.log(`[server] Sync progress event:`, event);
+        res.write(`data: ${JSON.stringify(event)}\n\n`);
+      };
 
       const { syncBookmarks } = require("./src/twitter");
       syncBookmarks(DATA_DIR, onProgress, { mode })
         .then(() => {
+          console.log(`[server] Sync completed successfully.`);
           // Save lastSyncAt after successful sync
           const updated = loadCredentials(DATA_DIR);
           if (updated) saveCredentials(DATA_DIR, { ...updated, lastSyncAt: new Date().toISOString() });
         })
-        .catch((err) => onProgress({ type: "error", message: err.message }))
+        .catch((err) => {
+          console.error(`[server] Sync failed with error:`, err.message);
+          onProgress({ type: "error", message: err.message });
+        })
         .finally(() => { clearInterval(pingInterval); res.end(); });
 
-      req.on("close", () => clearInterval(pingInterval));
+      req.on("close", () => {
+        console.log(`[server] /sync connection closed by client.`);
+        clearInterval(pingInterval);
+      });
       return;
     }
 
@@ -866,7 +879,7 @@ function createServer(port, dataDir) {
   });
 
   server.listen(port, "127.0.0.1", () =>
-    console.log(`Server running at http://localhost:${port}`)
+    console.log(`Server running at http://localhost:${server.address().port}`)
   );
 
   return server;
@@ -878,5 +891,7 @@ module.exports = { createServer };
 if (require.main === module) {
   const PORT = process.env.PORT || 3000;
   const DATA_DIR = process.env.DATA_DIR || __dirname;
-  createServer(PORT, DATA_DIR);
+  require("./src/proxy").disableUnreachableLoopbackProxy().finally(() => {
+    createServer(PORT, DATA_DIR);
+  });
 }

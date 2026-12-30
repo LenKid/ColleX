@@ -20,8 +20,9 @@ npm start          # launches Electron
 | `npm run build` | Build macOS DMG (electron-builder) |
 | `npm run build:win` | Build Windows installer |
 | `npm run pack` | Package to `dist/` directory (no installer) |
+| `npm test` | Run offline unit/integration tests (`test/run-tests.js`) — no network or credentials needed |
 
-There are no lint, typecheck, test, or format commands.
+There are no lint, typecheck, or format commands.
 
 ## Architecture
 
@@ -33,6 +34,7 @@ There are no lint, typecheck, test, or format commands.
 
 **Module systems differ:**
 - `main.js`, `server.js`, `src/` main-process files → **CommonJS** (`require`/`module.exports`)
+- Outbound Node `https` calls (in `src/twitter.js` and `server.js`) go through `src/proxy.js` (`withProxyOptions`) when `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`COLLEX_PROXY` are set (`NO_PROXY` honored; `HttpsProxyAgent` via HTTP CONNECT). Chromium login window uses OS proxy settings.
 - `app.js`, `src/renderer/*.js` → **ES modules** (`import`/`export`), loaded via `<script type="module">`
 
 **No bundler.** Renderer dependencies (`plyr`, `motion`, `jszip`) are loaded from `node_modules/` via `<script>` tags in `index.html`.
@@ -78,7 +80,10 @@ The app intercepts X GraphQL API requests in Electron's session to capture auth 
 | `index.html` | Main window HTML |
 | `login.html` | X login flow page |
 | `style.css` | All styles |
-| `src/twitter.js` | X GraphQL API calls (sync, remove, thread fetch) |
+| `src/twitter.js` | X GraphQL API calls (sync, remove, thread fetch), verified Bookmarks/delete queryId resolution, `viewerQuery` user info |
+| `src/auth-capture.js` | Pure helpers for X GraphQL URL/header token capture and x-web ESM chunk queryId extraction |
+| `src/proxy.js` | HTTP/HTTPS proxy agent resolution (`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`COLLEX_PROXY` + `NO_PROXY`) |
+| `test/*.test.js` | Offline test suites run by `npm test` (async `await` required) |
 | `src/credentials.js` | Load/save/clear credentials.json |
 | `src/browser-cookies.js` | Chrome cookie extraction (macOS only) |
 | `src/renderer/state.js` | Shared renderer state + localStorage persistence |

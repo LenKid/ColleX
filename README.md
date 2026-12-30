@@ -62,6 +62,25 @@ npm start
 
 **Requirements:** Node.js 20+, macOS. (Chrome is only needed if you want the one-click session-import path described below.)
 
+### Proxy support (optional)
+
+The login window (Chromium) already follows your system proxy, but Node-side X API and media requests do not. If you need to route those through a proxy, set environment variables before launching ColleX:
+
+- `HTTPS_PROXY` (or `https_proxy`) — proxy for HTTPS requests such as GraphQL sync, bookmark delete, user info and discovery fetches.
+- `HTTP_PROXY` (or `http_proxy`) and `ALL_PROXY` (or `all_proxy`) — fallbacks for HTTP targets / all targets.
+- `NO_PROXY` (or `no_proxy`) — comma-separated hosts/domains to bypass (`*` for all, `.twimg.com` for subdomains, `host:port` for a specific port).
+- `COLLEX_PROXY` — optional explicit override that takes precedence over the variables above.
+
+Use HTTP/HTTPS proxy URLs (`http://user:pass@host:port` or bare `host:port`); HTTP CONNECT tunneling is used. Example (PowerShell):
+
+```powershell
+$env:HTTPS_PROXY = "http://127.0.0.1:7890"
+npm start
+```
+
+If a **local** proxy (`127.0.0.1`, `localhost`, `::1`) is configured but not listening when ColleX starts (e.g. Clash was closed), ColleX warns and ignores that stale setting for the session so Node follows the same direct/OS proxy as the login window. Remote proxies are never bypassed.
+
+To run the offline test suite: `npm test` (no network or credentials needed).
 
 ## Storage
 

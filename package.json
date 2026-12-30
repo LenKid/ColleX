@@ -17,6 +17,7 @@
   "description": "Browse your X bookmarks in a beautiful visual desktop library",
   "dependencies": {
     "electron-updater": "^6.8.3",
+    "https-proxy-agent": "^7.0.6",
     "jszip": "^3.10.1",
     "motion": "^12.38.0",
     "plyr": "^3.8.4"
