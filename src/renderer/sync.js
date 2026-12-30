@@ -22,13 +22,17 @@ export const startSync = (btn, mode = "incremental") => {
       es.close();
       setTimeout(() => location.reload(), 1200);
     } else if (d.type === "error") {
-      btn.querySelector("span").textContent = "Sync failed";
-      btn.title = d.message;
+      const msg = d.message || "";
+      const resetMatch = msg.match(/Resets in ~(\d+) min/i);
+      if (resetMatch) {
+        btn.querySelector("span").textContent = `Rate limited · ~${resetMatch[1]}m`;
+      } else {
+        btn.querySelector("span").textContent = "Sync failed";
+      }
+      btn.title = msg;
       btn.disabled = false;
       es.close();
-      if (d.message.includes("re-login") || d.message.includes("Authentication")) {
-        window.electronAPI?.reLogin();
-      }
+      console.error("[sync] Error:", d.message);
     }
   };
 

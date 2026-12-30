@@ -7,17 +7,26 @@ function credentialsPath(dataDir) {
   return path.join(dataDir, FILENAME);
 }
 
-function loadCredentials(dataDir) {
+// Reads credentials.json without requiring completeness — useful when merging
+// partial captures (queryIds, lastSyncAt) so fields are never clobbered.
+function readRawCredentials(dataDir) {
   try {
     const raw = fs.readFileSync(credentialsPath(dataDir), "utf8");
-    const creds = JSON.parse(raw);
-    if (creds.bearerToken && creds.ct0 && creds.authToken && creds.queryId) {
-      return creds;
-    }
-    return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    return {};
   } catch {
-    return null;
+    return {};
   }
+}
+
+function loadCredentials(dataDir) {
+  const creds = readRawCredentials(dataDir);
+  const queryId = creds.queryId || creds.queryIds?.Bookmarks || "";
+  if (creds.bearerToken && creds.ct0 && creds.authToken && queryId) {
+    return { ...creds, queryId };
+  }
+  return null;
 }
 
 function saveCredentials(dataDir, creds) {
@@ -29,4 +38,4 @@ function clearCredentials(dataDir) {
   try { fs.unlinkSync(credentialsPath(dataDir)); } catch {}
 }
 
-module.exports = { loadCredentials, saveCredentials, clearCredentials };
+module.exports = { loadCredentials, readRawCredentials, saveCredentials, clearCredentials };

@@ -1,16 +1,37 @@
 const { app, BrowserWindow, session, shell, ipcMain, dialog, Menu } = require("electron");
+
+// Disable WebAuthn / Passkeys / Windows Hello prompts
+app.commandLine.appendSwitch("disable-features", "WebAuthentication");
 const net = require("net");
 const path = require("path");
 const { autoUpdater } = require("electron-updater");
-const { loadCredentials, saveCredentials, clearCredentials } = require("./src/credentials");
+const { loadCredentials, readRawCredentials, saveCredentials, clearCredentials } = require("./src/credentials");
 const { tryExtractChromeCookies } = require("./src/browser-cookies");
+const { fetchUserInfo, resolveBookmarksQueryId, FALLBACK_BEARER, BOOKMARKS_QUERY_ID_CANDIDATES } = require("./src/twitter");
+const {
+  GRAPHQL_URL_PATTERNS,
+  parseGraphQlRequestUrl,
+  isXHost,
+  extractTokensFromHeaders,
+  mergeCapturedTokens,
+  isBookmarksOperation,
+  isDeleteBookmarkOperation,
+} = require("./src/auth-capture");
 
 const isDev = !app.isPackaged;
 const DATA_DIR = isDev ? __dirname : app.getPath("userData");
 
+// In dev, isolate Chromium's profile (cookies, localStorage, IndexedDB) from the
+// packaged app's profile so a leftover lock/corrupt DB from the installed
+// version can't break the dev session (sqlite_open returned null errors).
+if (isDev) {
+  app.setPath("userData", path.join(app.getPath("appData"), "ColleX-dev"));
+}
+
 let mainWindow = null;
 let loginWindow = null;
 let serverPort = null;
+let loginInterceptorGeneration = 0;
 
 // --- Port discovery ---
 
@@ -27,6 +48,10 @@ function findFreePort() {
 // --- Window management ---
 
 function openMainWindow(port) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.focus();
+    return;
+  }
   const isWin = process.platform === "win32";
   mainWindow = new BrowserWindow({
     width: 1440,
@@ -60,8 +85,41 @@ function openMainWindow(port) {
   mainWindow.on("closed", () => { mainWindow = null; });
 }
 
+async function readSessionAuthCookies(ses) {
+  const pick = async (name) => {
+    try {
+      const all = await ses.cookies.get({ name });
+      const match = all.find((c) =>
+        c.domain && isXHost(c.domain.replace(/^\./, "")) && c.value
+      ) || all.find((c) => c.domain && (c.domain.endsWith("x.com") || c.domain.endsWith("twitter.com")) && c.value);
+      return match?.value || "";
+    } catch {
+      return "";
+    }
+  };
+  const [authToken, ct0] = await Promise.all([pick("auth_token"), pick("ct0")]);
+  return { authToken, ct0 };
+}
+
+function sendLoginStatus(win, message, type = "info") {
+  try {
+    if (win && !win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) {
+      win.webContents.send("auth-status", { message, type });
+    }
+  } catch {}
+}
+
 function openLoginWindow(port, autoLogin = false) {
-  loginWindow = new BrowserWindow({
+  const ses = session.defaultSession;
+  const gen = ++loginInterceptorGeneration;
+
+  // If a previous login window is still open (e.g. from re-login), close it cleanly
+  // without triggering its "Connection cancelled" flow (handled via generation).
+  if (loginWindow && !loginWindow.isDestroyed()) {
+    try { loginWindow.destroy(); } catch {}
+  }
+
+  const win = new BrowserWindow({
     width: 1000,
     height: 720,
     title: "Connect Your X Account",
@@ -72,96 +130,244 @@ function openLoginWindow(port, autoLogin = false) {
       nodeIntegration: false,
     },
   });
+  loginWindow = win;
 
-  let credentialsCaptured = false;
-
-  // Intercept Twitter GraphQL requests to capture auth credentials
-  loginWindow.webContents.session.webRequest.onBeforeSendHeaders(
-    { urls: ["*://x.com/i/api/graphql/*", "*://twitter.com/i/api/graphql/*"] },
-    (details, callback) => {
-      // Always pass through — never block the request
-      callback({ requestHeaders: details.requestHeaders });
-
-      const opMatch = details.url.match(/graphql\/([^/?]+)\/([^/?]+)/);
-      if (!opMatch) return;
-      const queryId = opMatch[1];
-      const operation = opMatch[2];
-
-      if (operation === "DeleteBookmark") {
-        const existing = loadCredentials(DATA_DIR) || {};
-        saveCredentials(DATA_DIR, {
-          ...existing,
-          deleteBookmarkQueryId: queryId,
-          queryIds: { ...(existing.queryIds || {}), DeleteBookmark: queryId },
-        });
-        return;
-      }
-
-      if (credentialsCaptured) return;
-
-      // Only the Bookmarks operation carries everything needed to bootstrap
-      // the app session.
-      if (operation !== "Bookmarks") return;
-
-      const h = details.requestHeaders;
-      const bearerRaw = h["authorization"] || h["Authorization"] || "";
-      const bearerToken = bearerRaw.replace(/^Bearer\s+/i, "").trim();
-      const ct0 = (h["x-csrf-token"] || h["X-Csrf-Token"] || "").trim();
-      const cookies = h["cookie"] || h["Cookie"] || "";
-      const authTokenMatch = cookies.match(/auth_token=([^;]+)/);
-      const authToken = authTokenMatch ? authTokenMatch[1].trim() : "";
-
-      if (!bearerToken || !ct0 || !authToken || !queryId) return;
-
-      credentialsCaptured = true;
-
-      const creds = {
-        bearerToken,
-        ct0,
-        authToken,
-        queryId,
-        capturedAt: new Date().toISOString(),
-      };
-
-      saveCredentials(DATA_DIR, creds);
-      console.log("✓ Credentials captured, queryId:", queryId);
-
-      // Fetch user info in background, then open main window
-      const { fetchUserInfo } = require("./src/twitter");
-      fetchUserInfo(creds).then((userInfo) => {
-        if (userInfo.userHandle) {
-          saveCredentials(DATA_DIR, { ...creds, ...userInfo });
-          console.log("✓ Logged in as @" + userInfo.userHandle);
-        }
-        if (loginWindow) { loginWindow.close(); loginWindow = null; }
-        openMainWindow(port);
-      }).catch(() => {
-        if (loginWindow) { loginWindow.close(); loginWindow = null; }
-        openMainWindow(port);
-      });
-    }
-  );
-
-  // Auto-redirect to bookmarks once user is logged in (auth_token cookie appears)
-  loginWindow.webContents.session.cookies.on("changed", (event, cookie) => {
-    if (
-      (cookie.domain.includes("twitter.com") || cookie.domain.includes("x.com")) &&
-      cookie.name === "auth_token" &&
-      !cookie.removed &&
-      !credentialsCaptured
-    ) {
-      setTimeout(() => {
-        if (loginWindow && !credentialsCaptured) {
-          loginWindow.loadURL("https://twitter.com/i/bookmarks");
-        }
-      }, 1500);
+  win.webContents.session.setDevicePermissionHandler(() => false);
+  win.webContents.session.setPermissionRequestHandler((webContents, permission, callback) => {
+    if (permission === "media" || permission === "notifications" || permission === "clipboard-read") {
+      callback(true);
+    } else {
+      callback(false);
     }
   });
 
-  loginWindow.on("closed", () => {
-    loginWindow = null;
+  let loginCompleted = false;
+  let windowClosed = false;
+  let finishPromise = null;
+  let capturedTokens = { bearerToken: "", ct0: "", authToken: "" };
+  let browserBookmarksQueryId = "";
+  let navTimer = null;
+  let cookieFallbackTimer = null;
+  let closeTimer = null;
+
+  const isCurrent = () => !windowClosed && loginInterceptorGeneration === gen;
+
+  async function mergeWithSessionCookies(partial) {
+    const fromSession = await readSessionAuthCookies(ses);
+    const merged = mergeCapturedTokens(capturedTokens, mergeCapturedTokens(partial, fromSession));
+    // Prefer non-empty captured bearer, then session/header, never empty
+    if (!merged.bearerToken && merged.ct0 && merged.authToken) {
+      merged.bearerToken = FALLBACK_BEARER;
+    }
+    capturedTokens = merged;
+    return merged;
+  }
+
+  async function tryFinishLogin() {
+    if (!isCurrent() || loginCompleted) return;
+    if (finishPromise) return finishPromise;
+
+    finishPromise = (async () => {
+      try {
+        const tokens = await mergeWithSessionCookies({});
+        if (!tokens.ct0 || !tokens.authToken) return; // not logged in yet
+
+        sendLoginStatus(win, "Signed in to X — verifying bookmark access…");
+
+        const base = {
+          ...readRawCredentials(DATA_DIR),
+          bearerToken: tokens.bearerToken || FALLBACK_BEARER,
+          ct0: tokens.ct0,
+          authToken: tokens.authToken,
+          capturedAt: new Date().toISOString(),
+        };
+
+        // Resolve a verified Bookmarks queryId. Never store another operation's
+        // queryId (that causes 404 {"message":"Query not found"} on /Bookmarks).
+        let verifiedQueryId = null;
+        try {
+          verifiedQueryId = await resolveBookmarksQueryId(base, DATA_DIR, {
+            preferredQueryId: browserBookmarksQueryId || null,
+            allowDiscovery: false,
+            timeoutMs: 8000,
+          });
+        } catch (err) {
+          console.warn("[login] Bookmarks queryId verification warning:", err.message);
+        }
+
+        const fallbackQueryId =
+          browserBookmarksQueryId ||
+          base.queryIds?.Bookmarks ||
+          base.queryId ||
+          BOOKMARKS_QUERY_ID_CANDIDATES[0];
+        const queryId = verifiedQueryId || fallbackQueryId;
+
+        const userInfo = await Promise.race([
+          fetchUserInfo(base).catch(() => ({})),
+          new Promise((resolve) => setTimeout(() => resolve({}), 8000)),
+        ]);
+
+        const finalCreds = {
+          ...base,
+          ...readRawCredentials(DATA_DIR),
+          bearerToken: base.bearerToken,
+          ct0: base.ct0,
+          authToken: base.authToken,
+          queryId,
+          queryIds: { ...(base.queryIds || {}), ...(readRawCredentials(DATA_DIR).queryIds || {}), Bookmarks: queryId },
+          ...(userInfo.userHandle ? userInfo : {}),
+        };
+        saveCredentials(DATA_DIR, finalCreds);
+
+        loginCompleted = true;
+        if (navTimer) { clearTimeout(navTimer); navTimer = null; }
+        if (cookieFallbackTimer) { clearTimeout(cookieFallbackTimer); cookieFallbackTimer = null; }
+
+        if (userInfo.userHandle) console.log("✓ Logged in as @" + userInfo.userHandle);
+        console.log("✓ Credentials captured and saved, Bookmarks queryId:", queryId);
+        sendLoginStatus(win, "Connected! Opening your library…", "success");
+
+        // Open the main window before closing the login window so the app never
+        // hits window-all-closed (which quits on Windows/Linux).
+        openMainWindow(port);
+
+        closeTimer = setTimeout(() => {
+          if (!windowClosed && win && !win.isDestroyed()) {
+            win.close();
+          }
+        }, 600);
+      } catch (err) {
+        console.error("[login] Error finishing login:", err?.message || err);
+        sendLoginStatus(
+          win,
+          "Couldn't finish connecting automatically. You are still signed in on X — click Retry or refresh.",
+          "error"
+        );
+      } finally {
+        finishPromise = null;
+      }
+    })();
+
+    return finishPromise;
+  }
+
+  function scheduleCookieFallbackCapture(delayMs = 6000) {
+    if (!isCurrent() || loginCompleted) return;
+    if (cookieFallbackTimer) return;
+    cookieFallbackTimer = setTimeout(() => {
+      cookieFallbackTimer = null;
+      if (!isCurrent() || loginCompleted || finishPromise) return;
+      // Complete from session cookies + verified Bookmarks queryId even if the
+      // page never called GraphQL or never called Bookmarks.
+      mergeWithSessionCookies({}).then((tokens) => {
+        if (tokens.ct0 && tokens.authToken) tryFinishLogin();
+      }).catch(() => {});
+    }, delayMs);
+  }
+
+  // Intercept all X GraphQL traffic (both x.com/i/api/graphql and api.x.com/graphql,
+  // legacy and Relay operation names). Never block or delay X's own requests.
+  try { ses.webRequest.onBeforeSendHeaders(null); } catch {}
+  ses.webRequest.onBeforeSendHeaders(
+    { urls: GRAPHQL_URL_PATTERNS },
+    (details, callback) => {
+      // Always pass through immediately
+      callback({ requestHeaders: details.requestHeaders });
+
+      if (!isCurrent()) return;
+      // CORS preflight OPTIONS requests never carry Authorization or Cookie
+      // headers (verified on Electron 31) — skip them and wait for the real GET/POST.
+      if (details.method === "OPTIONS") return;
+
+      try {
+        const parsed = parseGraphQlRequestUrl(details.url);
+        if (!parsed) return;
+        const { queryId, operation } = parsed;
+
+        if (isDeleteBookmarkOperation(operation)) {
+          const existing = readRawCredentials(DATA_DIR);
+          saveCredentials(DATA_DIR, {
+            ...existing,
+            deleteBookmarkQueryId: queryId,
+            deleteBookmarkOperation: operation,
+            queryIds: { ...(existing.queryIds || {}), [operation]: queryId },
+          });
+        }
+
+        if (isBookmarksOperation(operation)) {
+          browserBookmarksQueryId = queryId;
+        }
+
+        if (loginCompleted) return;
+
+        const headerTokens = extractTokensFromHeaders(details.requestHeaders);
+        capturedTokens = mergeCapturedTokens(capturedTokens, headerTokens);
+
+        if (capturedTokens.bearerToken && capturedTokens.ct0 && capturedTokens.authToken) {
+          tryFinishLogin();
+        } else if (capturedTokens.ct0 || headerTokens.bearerToken) {
+          // Cookie header may be omitted by Chromium in webRequest — read from jar
+          mergeWithSessionCookies(headerTokens).then((tokens) => {
+            if (tokens.ct0 && tokens.authToken) tryFinishLogin();
+          }).catch(() => {});
+        }
+      } catch (err) {
+        console.warn("[login] Header capture handler error:", err?.message || err);
+      }
+    }
+  );
+
+  const onCookieChanged = (_event, cookie) => {
+    if (!isCurrent() || loginCompleted) return;
+    if (!cookie || cookie.removed || cookie.name !== "auth_token") return;
+    if (!cookie.domain || (!cookie.domain.includes("x.com") && !cookie.domain.includes("twitter.com"))) return;
+
+    // Session is now authenticated. Navigate to a page that triggers X's app shell
+    // and GraphQL calls, and also arm a cookie-based fallback so login can't hang.
+    scheduleCookieFallbackCapture(7000);
+    if (navTimer) clearTimeout(navTimer);
+    navTimer = setTimeout(() => {
+      navTimer = null;
+      if (!isCurrent() || loginCompleted) return;
+      try {
+        const current = win.webContents.getURL() || "";
+        if (current.startsWith("file://") || /\/i\/flow\//.test(current)) {
+          win.loadURL("https://x.com/i/bookmarks");
+        }
+      } catch {}
+    }, 1500);
+  };
+  ses.cookies.on("changed", onCookieChanged);
+
+  // If user is already signed into X in this session and lands on any X page
+  // (home, /saved, /i/history, /i/bookmarks), ensure capture completes.
+  const onDidNavigate = () => {
+    if (!isCurrent() || loginCompleted) return;
+    readSessionAuthCookies(ses).then((cookies) => {
+      if (cookies.authToken && isCurrent() && !loginCompleted) {
+        scheduleCookieFallbackCapture(6000);
+      }
+    }).catch(() => {});
+  };
+  win.webContents.on("did-navigate", onDidNavigate);
+  win.webContents.on("did-navigate-in-page", onDidNavigate);
+
+  win.on("closed", () => {
+    windowClosed = true;
+    if (navTimer) clearTimeout(navTimer);
+    if (cookieFallbackTimer) clearTimeout(cookieFallbackTimer);
+    if (closeTimer) clearTimeout(closeTimer);
+    try { ses.cookies.removeListener("changed", onCookieChanged); } catch {}
+    try { win.webContents.removeListener("did-navigate", onDidNavigate); } catch {}
+    try { win.webContents.removeListener("did-navigate-in-page", onDidNavigate); } catch {}
+
+    if (loginInterceptorGeneration === gen) {
+      try { ses.webRequest.onBeforeSendHeaders(null); } catch {}
+      if (loginWindow === win) loginWindow = null;
+    }
+
     // If closed before capture and no main window, quit
-    if (!mainWindow && !credentialsCaptured) {
+    if (!mainWindow && !loginCompleted && loginInterceptorGeneration === gen) {
       dialog.showErrorBox(
         "Connection cancelled",
         "You closed the login window before connecting. Reopen the app to try again."
@@ -172,12 +378,23 @@ function openLoginWindow(port, autoLogin = false) {
 
   if (autoLogin) {
     // Cookies were pre-injected into the session; going straight to bookmarks
-    // triggers the GraphQL request that the interceptor above captures.
-    // If cookies are stale, X will redirect to the login page in this same
-    // window — user can fall back to manual login without us doing anything.
-    loginWindow.loadURL("https://x.com/i/bookmarks");
+    // triggers GraphQL requests that the interceptor above captures.
+    scheduleCookieFallbackCapture(8000);
+    win.loadURL("https://x.com/i/bookmarks");
   } else {
-    loginWindow.loadFile(path.join(__dirname, "login.html"));
+    // If session already has auth_token (e.g. cookies persisted in dev profile),
+    // skip straight to capturing instead of asking the user to log in again.
+    readSessionAuthCookies(ses).then((cookies) => {
+      if (!isCurrent()) return;
+      if (cookies.authToken) {
+        scheduleCookieFallbackCapture(6000);
+        win.loadURL("https://x.com/i/bookmarks");
+      } else {
+        win.loadFile(path.join(__dirname, "login.html"));
+      }
+    }).catch(() => {
+      if (isCurrent()) win.loadFile(path.join(__dirname, "login.html"));
+    });
   }
 }
 
@@ -239,8 +456,17 @@ async function beginAuthFlow() {
 
 ipcMain.handle("re-login", async () => {
   clearCredentials(DATA_DIR);
-  if (mainWindow) { mainWindow.close(); mainWindow = null; }
+  try {
+    await session.defaultSession.clearStorageData({
+      storages: ["cookies", "localstorage", "indexdb", "websql", "cache"],
+    });
+  } catch (err) {
+    console.error("Failed to clear session storage during re-login:", err);
+  }
+  // Open the login window before closing mainWindow so window-all-closed never
+  // fires mid-transition on Windows/Linux.
   await beginAuthFlow();
+  if (mainWindow) { mainWindow.close(); mainWindow = null; }
 });
 
 ipcMain.handle("app-version", () => app.getVersion());
@@ -481,6 +707,9 @@ function createAppMenu() {
 // --- App startup ---
 
 app.whenReady().then(async () => {
+  // Align Node's proxy usage with the OS/Chromium proxy before any outbound calls.
+  await require("./src/proxy").disableUnreachableLoopbackProxy();
+
   serverPort = await findFreePort();
 
   // Start HTTP server (OG proxy, video proxy, static files, /sync SSE)

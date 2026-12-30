@@ -117,9 +117,36 @@
     .status {
       margin-top: 20px;
       font-size: 13px;
-      color: rgba(255,255,255,0.4);
-      min-height: 20px;
+      color: rgba(255,255,255,0.6);
+      min-height: 24px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      background: rgba(255,255,255,0.03);
+      border: 1px solid rgba(255,255,255,0.06);
     }
+
+    .status.success { color: #4ade80; border-color: rgba(74,222,128,0.2); background: rgba(74,222,128,0.05); }
+    .status.error { color: #f87171; border-color: rgba(248,113,113,0.2); background: rgba(248,113,113,0.05); }
+
+    .actions {
+      margin-top: 16px;
+      display: flex;
+      gap: 10px;
+      justify-content: center;
+    }
+
+    .btn-secondary {
+      display: none;
+      padding: 10px 20px;
+      background: rgba(255,255,255,0.08);
+      color: #fff;
+      border: 1px solid rgba(255,255,255,0.15);
+      border-radius: 100px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .btn-secondary:hover { background: rgba(255,255,255,0.12); }
   </style>
 </head>
 <body>
@@ -144,7 +171,7 @@
       </div>
       <div class="step">
         <div class="step-num">3</div>
-        <span>Once your Bookmarks page opens, ColleX connects automatically. Your bookmark data stays local on this device and is never shared by the app.</span>
+        <span>As soon as you finish signing in, ColleX detects your session and connects automatically — you don't need to open a specific page. Your bookmark data stays local on this device.</span>
       </div>
     </div>
 
@@ -153,18 +180,58 @@
       <span id="btn-label">Open X Login</span>
     </button>
 
-    <div class="status" id="status"></div>
+    <div class="status" id="status">Ready to connect. Click above to start.</div>
+
+    <div class="actions">
+      <button class="btn-secondary" id="retry-btn">Start Over / Retry</button>
+    </div>
   </div>
 
   <script>
-    document.getElementById("connect-btn").addEventListener("click", () => {
-      document.getElementById("spinner").style.display = "block";
-      document.getElementById("btn-label").textContent = "Opening…";
-      document.getElementById("connect-btn").disabled = true;
-      document.getElementById("status").textContent = "Waiting for X sign-in and your Bookmarks page…";
-      // Navigate this window to X; the main process interceptor handles the rest
+    const connectBtn = document.getElementById("connect-btn");
+    const spinner = document.getElementById("spinner");
+    const btnLabel = document.getElementById("btn-label");
+    const statusEl = document.getElementById("status");
+    const retryBtn = document.getElementById("retry-btn");
+    let connected = false;
+
+    connectBtn.addEventListener("click", () => {
+      spinner.style.display = "block";
+      btnLabel.textContent = "Opening…";
+      connectBtn.disabled = true;
+      retryBtn.style.display = "none";
+      statusEl.textContent = "Opening X login page…";
+      statusEl.className = "status";
       window.location.href = "https://x.com/i/flow/login";
     });
+
+    retryBtn.addEventListener("click", () => {
+      window.location.reload();
+    });
+
+    if (window.electronAPI && window.electronAPI.onAuthStatus) {
+      window.electronAPI.onAuthStatus(({ message, type }) => {
+        statusEl.textContent = message;
+        statusEl.className = "status " + (type || "");
+        if (type === "success") {
+          connected = true;
+          spinner.style.display = "none";
+          btnLabel.textContent = "Connected!";
+        } else if (type === "error") {
+          spinner.style.display = "none";
+          retryBtn.style.display = "inline-block";
+        }
+      });
+    }
+
+    // Timeout safety net (45s) — purely informational, never logs out
+    setTimeout(() => {
+      if (!connected && statusEl.className.indexOf("success") === -1) {
+        statusEl.textContent = "Taking longer than expected? Make sure you've finished signing in to X, then click Start Over / Retry.";
+        statusEl.className = "status error";
+        retryBtn.style.display = "inline-block";
+      }
+    }, 45000);
   </script>
 </body>
 </html>
