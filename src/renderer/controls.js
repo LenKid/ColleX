@@ -1,7 +1,7 @@
 // --- UI Controls: search, media filter, view menu, sort, folder, bottom bar, user pill ---
 
 import { state, CONFIG, saveViewState, applyTheme, VALID_PAGE_SIZES } from './state.js';
-import { escapeHtml, stopControlEvents } from './helpers.js';
+import { escapeHtml, stopControlEvents, updateResultsCount, showToast } from './helpers.js';
 import { rebuildGrid } from './grid.js';
 import { selectState, enterSelectMode, exitSelectMode, downloadSelected } from './select.js';
 import { startSync } from './sync.js';
@@ -14,6 +14,45 @@ const SORT_LABELS = {
   reposts: "Most Reposted",
 };
 
+// Keep aria-expanded on every dropdown pill in sync with its `.open` class.
+const syncDropdownAria = (dropdown) => {
+  if (!dropdown || !dropdown.classList?.contains("folder-dropdown")) return;
+  dropdown._trigger?.setAttribute("aria-expanded", String(dropdown.classList.contains("open")));
+};
+if (typeof MutationObserver !== "undefined" && typeof document !== "undefined") {
+  new MutationObserver((records) => {
+    for (const r of records) syncDropdownAria(r.target);
+  }).observe(document.body, { attributes: true, attributeFilter: ["class"], subtree: true });
+}
+
+// Make every dropdown pill keyboard-operable (Enter/Space to open, Escape to close).
+const wireDropdownPill = (pill, dropdown) => {
+  dropdown._trigger = pill;
+  pill.setAttribute("role", "button");
+  pill.setAttribute("tabindex", "0");
+  pill.setAttribute("aria-haspopup", "true");
+  pill.setAttribute("aria-expanded", "false");
+  pill.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      pill.click();
+    } else if (e.key === "Escape" && dropdown.classList.contains("open")) {
+      e.stopPropagation();
+      dropdown.classList.remove("open");
+      pill.focus();
+    }
+  });
+};
+
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  const open = document.querySelector(".folder-dropdown.open");
+  if (open) {
+    open.classList.remove("open");
+    open._trigger?.focus();
+  }
+});
+
 // Close every open dropdown except the one passed in. All dropdowns share
 // the `.folder-dropdown` class, so a single selector catches them regardless
 // of their individual IDs.
@@ -23,24 +62,24 @@ const closeOtherDropdowns = (keepOpen = null) => {
   });
 };
 
-export const createControlsRight = () => {
+export const createControlsRight = (container = document.body) => {
   const bar = document.createElement("div");
   bar.id = "controls-right";
   bar.className = "controls-right";
   stopControlEvents(bar);
-  document.body.appendChild(bar);
+  container.appendChild(bar);
   return bar;
 };
 
-export const createAppLogo = () => {
+export const createAppLogo = (container = document.body) => {
   const logo = document.createElement("div");
   logo.id = "app-logo";
   logo.className = "app-logo";
   logo.innerHTML = `<img src="assets/AppLogo.svg" alt="ColleX" draggable="false">`;
-  document.body.appendChild(logo);
+  container.appendChild(logo);
 };
 
-export const createSearchBar = () => {
+export const createSearchBar = (container = document.body) => {
   const bar = document.createElement("div");
   bar.id = "search-bar";
   bar.className = "search-bar";
@@ -49,7 +88,7 @@ export const createSearchBar = () => {
       <circle cx="11" cy="11" r="8"></circle>
       <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
     </svg>
-    <input id="search-input" type="text" placeholder="Search by text or author…" autocomplete="off" spellcheck="false">
+    <input id="search-input" type="text" aria-label="Search bookmarks by text or author" placeholder="Search by text or author…" autocomplete="off" spellcheck="false">
     <button id="search-clear" class="search-clear" aria-label="Clear search">
       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
         <line x1="18" y1="6" x2="6" y2="18"></line>
@@ -58,7 +97,7 @@ export const createSearchBar = () => {
     </button>
   `;
   stopControlEvents(bar);
-  document.body.appendChild(bar);
+  container.appendChild(bar);
 
   const input = document.getElementById("search-input");
   const clearBtn = document.getElementById("search-clear");
@@ -79,9 +118,29 @@ export const createSearchBar = () => {
     clearBtn.style.pointerEvents = "none";
     rebuildGrid(false);
   });
+
+  document.addEventListener("keydown", (e) => {
+    const active = document.activeElement;
+    const typing = active === input || active?.tagName === "TEXTAREA" || active?.isContentEditable;
+    if (e.key === "/" && !typing && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      input.focus();
+      input.select();
+    } else if (e.key === "Escape" && active === input) {
+      if (input.value) {
+        input.value = "";
+        state.activeSearch = "";
+        clearBtn.style.opacity = "0";
+        clearBtn.style.pointerEvents = "none";
+        rebuildGrid(false);
+      } else {
+        input.blur();
+      }
+    }
+  });
 };
 
-export const createMediaTypeFilter = () => {
+export const createMediaTypeFilter = (container = document.body) => {
   const wrap = document.createElement("div");
   wrap.id = "media-filter";
   wrap.className = "media-filter";
@@ -112,7 +171,7 @@ export const createMediaTypeFilter = () => {
     wrap.appendChild(btn);
   }
 
-  document.body.appendChild(wrap);
+  container.appendChild(wrap);
 };
 
 export const createBottomControls = () => {
@@ -122,12 +181,16 @@ export const createBottomControls = () => {
   const badge = document.createElement("div");
   badge.id = "results-count";
   badge.className = "results-count";
-  badge.textContent = state.filteredBookmarks.length;
+  updateResultsCount(state.filteredBookmarks.length);
 
   // Pagination pill + sidebar
   const pagPill = document.createElement("div");
   pagPill.id = "pagination-pill";
   pagPill.className = "pagination-pill";
+  pagPill.setAttribute("role", "button");
+  pagPill.setAttribute("tabindex", "0");
+  pagPill.setAttribute("aria-haspopup", "dialog");
+  pagPill.setAttribute("aria-expanded", "false");
   const updatePagPillLabel = () => {
     const label = state.paginationMode === "paged" ? "Paged" : "Infinite Scroll";
     const size = state.pageSize;
@@ -210,23 +273,33 @@ export const createBottomControls = () => {
   const openModal = () => {
     renderModalContent();
     overlay.classList.add("open");
+    pagPill.setAttribute("aria-expanded", "true");
+    modalContent.querySelector(".pag-modal-option")?.focus();
   };
 
-  const closeModal = () => {
+  const closeModal = (restoreFocus = false) => {
     overlay.classList.remove("open");
+    pagPill.setAttribute("aria-expanded", "false");
+    if (restoreFocus) pagPill.focus();
   };
 
-  modalClose.addEventListener("click", closeModal);
+  modalClose.addEventListener("click", () => closeModal());
   overlay.addEventListener("click", (e) => {
     if (e.target === overlay) closeModal();
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && overlay.classList.contains("open")) closeModal();
+    if (e.key === "Escape" && overlay.classList.contains("open")) closeModal(true);
   });
 
   pagPill.addEventListener("click", (e) => {
     e.stopPropagation();
     openModal();
+  });
+  pagPill.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      openModal();
+    }
   });
 
   const selectToggle = document.createElement("button");
@@ -280,6 +353,7 @@ export const createBottomControls = () => {
     });
     document.addEventListener("click", () => syncDropdown.classList.remove("open"));
 
+    wireDropdownPill(syncBtn, syncDropdown);
     syncWrapper.appendChild(syncBtn);
     syncWrapper.appendChild(syncDropdown);
     wrap.appendChild(syncWrapper);
@@ -495,6 +569,7 @@ export const createViewMenu = (container) => {
   });
   document.addEventListener("click", () => dropdown.classList.remove("open"));
 
+  wireDropdownPill(pill, dropdown);
   wrapper.appendChild(pill);
   wrapper.appendChild(dropdown);
   container.appendChild(wrapper);
@@ -521,6 +596,7 @@ export const createSortPill = (container) => {
   dropdown.id = "sort-dropdown";
   dropdown.className = "folder-dropdown";
 
+  wireDropdownPill(pill, dropdown);
   wrapper.appendChild(pill);
   wrapper.appendChild(dropdown);
   container.appendChild(wrapper);
@@ -567,6 +643,7 @@ export const createFolderPill = (container) => {
   dropdown.id = "folder-dropdown";
   dropdown.className = "folder-dropdown";
 
+  wireDropdownPill(pill, dropdown);
   wrapper.appendChild(pill);
   wrapper.appendChild(dropdown);
   container.appendChild(wrapper);
@@ -736,6 +813,77 @@ const openAboutModal = () => {
   requestAnimationFrame(() => aboutModalEl.classList.add("open"));
 };
 
+const generateColleXBackup = async (userInfo) => {
+  const toast = showToast("Generating backup ZIP…", { tone: "progress", sticky: true });
+  try {
+    const zip = new window.JSZip();
+    const bookmarks = state.allBookmarks || [];
+    const folders = state.folders || [];
+
+    let photosCount = 0;
+    let videosCount = 0;
+    let gifsCount = 0;
+
+    for (const bm of bookmarks) {
+      const imgs = bm.images || [];
+      const hasPhoto = imgs.some(i => i.type === "photo" || (!i.type && i.url));
+      const hasVideo = imgs.some(i => i.type === "video");
+      const hasGif = imgs.some(i => i.type === "animated_gif");
+      if (hasPhoto) photosCount++;
+      if (hasVideo) videosCount++;
+      if (hasGif) gifsCount++;
+    }
+
+    const metadata = {
+      appName: "ColleX",
+      version: "1.0.5",
+      createdAt: new Date().toISOString(),
+      account: {
+        handle: userInfo?.handle || null,
+        name: userInfo?.name || null,
+        avatar: userInfo?.avatar || null,
+      },
+      stats: {
+        totalBookmarks: bookmarks.length,
+        photosCount,
+        videosCount,
+        gifsCount,
+        foldersCount: folders.length,
+      },
+      lastSyncAt: userInfo?.lastSyncAt || null,
+    };
+
+    const dataPayload = {
+      bookmarks,
+      folders,
+    };
+
+    zip.file("bookmarks-data.json", JSON.stringify(dataPayload, null, 2));
+    zip.file("metadata.json", JSON.stringify(metadata, null, 2));
+    zip.file(
+      "README.md",
+      `# ColleX Backup\n\n- **App**: ColleX (X Bookmarks Library)\n- **Account**: @${metadata.account.handle || "unknown"} (${metadata.account.name || ""})\n- **Backup Date**: ${metadata.createdAt}\n- **Total Bookmarks**: ${bookmarks.length}\n- **Photos**: ${photosCount}\n- **Videos**: ${videosCount}\n- **GIFs**: ${gifsCount}\n- **Folders**: ${folders.length}\n\nThis archive contains your complete local X bookmarks database and library metadata.\n`
+    );
+
+    const zipBlob = await zip.generateAsync({ type: "blob", compression: "DEFLATE", compressionOptions: { level: 6 } });
+    const timestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const handlePart = metadata.account.handle ? `_${metadata.account.handle}` : "";
+    const filename = `ColleX_Backup${handlePart}_${timestamp}.zip`;
+
+    const url = URL.createObjectURL(zipBlob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+
+    toast.update("Backup ZIP downloaded successfully!", { tone: "success", duration: 4000 });
+  } catch (err) {
+    console.error("[backup] Failed to generate backup ZIP:", err);
+    toast.update(`Backup failed: ${err.message}`, { tone: "error", duration: 6000 });
+  }
+};
+
 // Builds the contents of the user dropdown, including the About + Disconnect items.
 // Called both before /user-info resolves (no user info) and after (with user info).
 const buildUserDropdown = (dropdown, userInfo) => {
@@ -751,10 +899,16 @@ const buildUserDropdown = (dropdown, userInfo) => {
       </div>
       <div class="user-dropdown-divider"></div>
     ` : ""}
+    <button class="folder-dropdown-item user-backup-btn">Export Backup ZIP</button>
     <button class="folder-dropdown-item user-about-btn">About</button>
     <button class="folder-dropdown-item user-disconnect-btn">Disconnect account</button>
   `;
 
+  dropdown.querySelector(".user-backup-btn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    dropdown.classList.remove("open");
+    generateColleXBackup(userInfo);
+  });
   dropdown.querySelector(".user-about-btn").addEventListener("click", (e) => {
     e.stopPropagation();
     dropdown.classList.remove("open");
@@ -790,6 +944,7 @@ export const createUserPill = (container) => {
   });
   document.addEventListener("click", () => dropdown.classList.remove("open"));
 
+  wireDropdownPill(pill, dropdown);
   wrapper.appendChild(pill);
   wrapper.appendChild(dropdown);
   container.appendChild(wrapper);
@@ -986,6 +1141,7 @@ export const createExportMenu = (container) => {
 
   document.addEventListener("click", () => dropdown.classList.remove("open"));
 
+  wireDropdownPill(pill, dropdown);
   wrapper.appendChild(pill);
   wrapper.appendChild(dropdown);
   container.appendChild(wrapper);
